@@ -48,7 +48,7 @@ fn file_for_variant(variant: &str) -> &'static str {
     match variant.to_ascii_lowercase().as_str() {
         "sf12" | "stock12" | "stockfish12" => "stockfish12.gfnet",
         "v9" | "v9-evo" | "guitarfish_v9" => "guitarfish_v9.gfnet",
-        _ => "guitarfish_v64.gfnet",
+        _ => "guitarfish_v9.gfnet",
     }
 }
 fn resolve_path(path: &str) -> PathBuf {
