@@ -1,4 +1,4 @@
-# Guitarfish Rust 0.4.0 — advanced-search port
+# Guitarfish Rust 0.4.0
 
 ## Architecture
 
