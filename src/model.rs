@@ -1,0 +1,347 @@
+//! Three explicitly versioned, pre-converted NNUE backends.
+//! Binary weights are data, not executable serialized objects.
+use crate::simd::{dot_f32, dot_u8_i8};
+use std::fs;
+use std::path::Path;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Sf12,
+    V64,
+    V9,
+}
+
+pub enum Model {
+    Sf12 {
+        ft_bias: Vec<i16>,
+        ft: Vec<i16>,
+        h1_bias: Vec<i32>,
+        h1: Vec<i8>,
+        h2_bias: Vec<i32>,
+        h2: Vec<i8>,
+        out_bias: i32,
+        out: Vec<i8>,
+    },
+    V64 {
+        ft_bias: Vec<f32>,
+        ft: Vec<f32>,
+        h1_bias: Vec<f32>,
+        h1: Vec<f32>,
+        h2_bias: Vec<f32>,
+        h2: Vec<f32>,
+        out_bias: f32,
+        out: Vec<f32>,
+        scale: f32,
+    },
+    V9 {
+        ft_bias: Vec<f32>,
+        ft: Vec<f32>,
+        h1_bias: Vec<f32>,
+        h1: Vec<f32>,
+        h2_bias: Vec<f32>,
+        h2: Vec<f32>,
+        out_bias: Vec<f32>,
+        out: Vec<f32>,
+        scale: f32,
+    },
+}
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, len: usize) -> Result<&'a [u8], String> {
+        let end = self.pos.checked_add(len).ok_or("Overflow in weights")?;
+        if end > self.buf.len() {
+            return Err("Truncated network".to_string());
+        }
+        let v = &self.buf[self.pos..end];
+        self.pos = end;
+        Ok(v)
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+    fn fvec(&mut self, n: usize) -> Result<Vec<f32>, String> {
+        let b = self.bytes(n.checked_mul(4).ok_or("Weight array overflow")?)?;
+        let v: Vec<f32> = b
+            .chunks_exact(4)
+            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+            .collect();
+        if v.iter().any(|x| !x.is_finite()) {
+            return Err("Nonfinite weights".to_string());
+        }
+        Ok(v)
+    }
+    fn i16vec(&mut self, n: usize) -> Result<Vec<i16>, String> {
+        Ok(self
+            .bytes(n.checked_mul(2).ok_or("Weight array overflow")?)?
+            .chunks_exact(2)
+            .map(|x| i16::from_le_bytes(x.try_into().unwrap()))
+            .collect())
+    }
+    fn i32vec(&mut self, n: usize) -> Result<Vec<i32>, String> {
+        Ok(self
+            .bytes(n.checked_mul(4).ok_or("Weight array overflow")?)?
+            .chunks_exact(4)
+            .map(|x| i32::from_le_bytes(x.try_into().unwrap()))
+            .collect())
+    }
+    fn i8vec(&mut self, n: usize) -> Result<Vec<i8>, String> {
+        Ok(self.bytes(n)?.iter().map(|&x| x as i8).collect())
+    }
+}
+
+impl Model {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if data.len() > 68_000_000 {
+            return Err("Network exceeds 68 MB limit".into());
+        }
+        let mut r = Reader { buf: &data, pos: 0 };
+        if r.bytes(8)? != b"GFNETV01" {
+            return Err("Bad .gfnet magic".into());
+        }
+        let kind = r.u32()?;
+        let features = r.u32()? as usize;
+        let width = r.u32()? as usize;
+        let scale = r.f32()?;
+        let result = match (kind, features, width) {
+            (1, 41024, 256) => {
+                let ft_bias = r.i16vec(256)?;
+                let ft = r.i16vec(41024 * 256)?;
+                let h1_bias = r.i32vec(32)?;
+                let h1 = r.i8vec(32 * 512)?;
+                let h2_bias = r.i32vec(32)?;
+                let h2 = r.i8vec(32 * 32)?;
+                let out_bias = r.i32vec(1)?[0];
+                let out = r.i8vec(32)?;
+                Model::Sf12 {
+                    ft_bias,
+                    ft,
+                    h1_bias,
+                    h1,
+                    h2_bias,
+                    h2,
+                    out_bias,
+                    out,
+                }
+            }
+            (2, 7106, 1024) => {
+                let ft_bias = r.fvec(1024)?;
+                let ft = r.fvec(7106 * 1024)?;
+                let h1_bias = r.fvec(64)?;
+                let h1 = r.fvec(64 * 1024)?;
+                let h2_bias = r.fvec(32)?;
+                let h2 = r.fvec(32 * 128)?;
+                let out_bias = r.fvec(1)?[0];
+                let out = r.fvec(32)?;
+                Model::V64 {
+                    ft_bias,
+                    ft,
+                    h1_bias,
+                    h1,
+                    h2_bias,
+                    h2,
+                    out_bias,
+                    out,
+                    scale,
+                }
+            }
+            (3, 12288, 512) => {
+                let ft_bias = r.fvec(512)?;
+                let ft = r.fvec(12288 * 512)?;
+                let h1_bias = r.fvec(32)?;
+                let h1 = r.fvec(32 * 1024)?;
+                let h2_bias = r.fvec(16)?;
+                let h2 = r.fvec(16 * 32)?;
+                let out_bias = r.fvec(8)?;
+                let out = r.fvec(8 * 48)?;
+                Model::V9 {
+                    ft_bias,
+                    ft,
+                    h1_bias,
+                    h1,
+                    h2_bias,
+                    h2,
+                    out_bias,
+                    out,
+                    scale,
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported model kind={kind} features={features} width={width}"
+                ))
+            }
+        };
+        if r.pos != data.len() {
+            return Err("Unexpected trailing bytes".into());
+        }
+        if !(0.1..=10000.0).contains(&scale) {
+            return Err("Invalid score scale".into());
+        }
+        Ok(result)
+    }
+
+    pub fn kind(&self) -> Kind {
+        match self {
+            Model::Sf12 { .. } => Kind::Sf12,
+            Model::V64 { .. } => Kind::V64,
+            Model::V9 { .. } => Kind::V9,
+        }
+    }
+    pub fn width(&self) -> usize {
+        match self.kind() {
+            Kind::Sf12 => 256,
+            Kind::V64 => 1024,
+            Kind::V9 => 512,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self.kind() {
+            Kind::Sf12 => "Stockfish 12 HalfKP",
+            Kind::V64 => "Guitarfish V6.4 KingIn",
+            Kind::V9 => "Guitarfish V9-EVO",
+        }
+    }
+
+    pub fn row_i16(&self, idx: usize) -> &[i16] {
+        match self {
+            Model::Sf12 { ft, .. } => &ft[idx * 256..(idx + 1) * 256],
+            _ => unreachable!(),
+        }
+    }
+    pub fn row_f32(&self, idx: usize) -> &[f32] {
+        match self {
+            Model::V64 { ft, .. } => &ft[idx * 1024..(idx + 1) * 1024],
+            Model::V9 { ft, .. } => &ft[idx * 512..(idx + 1) * 512],
+            _ => unreachable!(),
+        }
+    }
+    pub fn initialize(&self, accf: &mut [f32], acci: &mut [i32]) {
+        match self {
+            Model::Sf12 { ft_bias, .. } => {
+                for p in 0..2 {
+                    for j in 0..256 {
+                        acci[p * 256 + j] = ft_bias[j] as i32;
+                    }
+                }
+            }
+            Model::V64 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
+                let w = ft_bias.len();
+                for p in 0..2 {
+                    accf[p * w..(p + 1) * w].copy_from_slice(ft_bias);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn eval(&self, floats: &[f32], ints: &[i32], stm: usize, piece_count: usize) -> i32 {
+        match self {
+            Model::Sf12 {
+                h1_bias,
+                h1,
+                h2_bias,
+                h2,
+                out_bias,
+                out,
+                ..
+            } => {
+                let mut input = [0u8; 512];
+                for p in 0..2 {
+                    for i in 0..256 {
+                        input[p * 256 + i] = ints[(stm ^ p) * 256 + i].clamp(0, 127) as u8;
+                    }
+                }
+                let mut layer = [0u8; 32];
+                for o in 0..32 {
+                    let sum = h1_bias[o] + dot_u8_i8(&input, &h1[o * 512..(o + 1) * 512]);
+                    layer[o] = (sum >> 6).clamp(0, 127) as u8;
+                }
+                let mut value = *out_bias;
+                for o in 0..32 {
+                    let sum = h2_bias[o] + dot_u8_i8(&layer, &h2[o * 32..(o + 1) * 32]);
+                    value += (out[o] as i32) * (sum >> 6).clamp(0, 127);
+                }
+                // SF12 integer-domain output, then PawnValueEg=208 centipawn scaling.
+                let native = value / 16;
+                ((native * 100) / 208).clamp(-28000, 28000)
+            }
+            Model::V64 {
+                h1_bias,
+                h1,
+                h2_bias,
+                h2,
+                out_bias,
+                out,
+                scale,
+                ..
+            } => {
+                let mut pooled = [0f32; 1024];
+                for p in 0..2 {
+                    for j in 0..512 {
+                        let a = floats[(stm ^ p) * 1024 + j].clamp(0.0, 1.0);
+                        let b = floats[(stm ^ p) * 1024 + j + 512].clamp(0.0, 1.0);
+                        pooled[p * 512 + j] = a * b;
+                    }
+                }
+                let mut z = [0f32; 128];
+                for o in 0..64 {
+                    let v = h1_bias[o] + dot_f32(&h1[o * 1024..(o + 1) * 1024], &pooled);
+                    let c = v.clamp(0.0, 1.0);
+                    z[o] = c;
+                    z[o + 64] = c * c;
+                }
+                let mut value = *out_bias;
+                for o in 0..32 {
+                    let v = h2_bias[o] + dot_f32(&h2[o * 128..(o + 1) * 128], &z);
+                    let c = v.clamp(0.0, 1.0);
+                    value += out[o] * c * c;
+                }
+                ((value * scale) as i32).clamp(-28000, 28000)
+            }
+            Model::V9 {
+                h1_bias,
+                h1,
+                h2_bias,
+                h2,
+                out_bias,
+                out,
+                scale,
+                ..
+            } => {
+                // Important: V9 applies SCReLU to each 512-wide perspective, not pairwise.
+                let mut act = [0f32; 1024];
+                for p in 0..2 {
+                    for j in 0..512 {
+                        let x = floats[(stm ^ p) * 512 + j].clamp(0.0, 1.0);
+                        act[p * 512 + j] = x * x;
+                    }
+                }
+                let mut hidden = [0f32; 48];
+                for o in 0..32 {
+                    let v = h1_bias[o] + dot_f32(&h1[o * 1024..(o + 1) * 1024], &act);
+                    let c = v.clamp(0.0, 1.0);
+                    hidden[o] = c * c;
+                }
+                for o in 0..16 {
+                    let v = h2_bias[o] + dot_f32(&h2[o * 32..(o + 1) * 32], &hidden[..32]);
+                    let c = v.clamp(0.0, 1.0);
+                    hidden[32 + o] = c * c;
+                }
+                let bucket = ((piece_count.saturating_sub(1)) / 4).min(7);
+                let mut value = out_bias[bucket];
+                for i in 0..48 {
+                    value += out[bucket * 48 + i] * hidden[i];
+                }
+                ((value * scale) as i32).clamp(-28000, 28000)
+            }
+        }
+    }
+}

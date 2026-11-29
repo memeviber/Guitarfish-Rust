@@ -1,0 +1,79 @@
+name: Build and test Guitarfish Rust (Windows x64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'models/**'
+      - 'Cargo.toml'
+      - '.github/workflows/build-windows.yml'
+      - 'tools/**'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: portable
+            cpu: x86-64
+            features: ''
+          - name: avx2
+            cpu: x86-64-v3
+            features: pext
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Compile and test the actual target variant
+        shell: pwsh
+        env:
+          BUILD_CPU: ${{ matrix.cpu }}
+          BUILD_FEATURES: ${{ matrix.features }}
+          RUST_MIN_STACK: '33554432'
+        run: |
+          $env:RUSTFLAGS = "-C target-cpu=$env:BUILD_CPU -C target-feature=+crt-static"
+          $extra = @()
+          if ($env:BUILD_FEATURES) { $extra = @('--features', $env:BUILD_FEATURES) }
+          cargo test --release @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release @extra
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package CCRL-ready folder (V9 Flagship Only)
+        shell: pwsh
+        env:
+          BUILD_NAME: ${{ matrix.name }}
+        run: |
+          $dist = "release/Guitarfish-$env:BUILD_NAME"
+          New-Item -ItemType Directory -Force $dist | Out-Null
+          
+          Copy-Item target/release/guitarfish.exe "$dist/guitarfish.exe"
+          
+          if (Test-Path models/guitarfish_v9.gfnet) {
+              New-Item -ItemType Directory -Force "$dist/models" | Out-Null
+              Copy-Item models/guitarfish_v9.gfnet "$dist/models/"
+          }
+          
+          Copy-Item README.md "$dist/README.md"
+          Copy-Item LICENSE "$dist/LICENSE"
+          Copy-Item LICENSE-COZY-MIT "$dist/LICENSE-COZY-MIT"
+          Copy-Item THIRD_PARTY_NOTICES.md "$dist/THIRD_PARTY_NOTICES.md"
+          
+          New-Item -ItemType Directory -Force "$dist/source" | Out-Null
+          Copy-Item -Recurse src,tools,tests "$dist/source/"
+          Copy-Item Cargo.toml,Cargo.lock,LICENSE,LICENSE-COZY-MIT,THIRD_PARTY_NOTICES.md "$dist/source/"
+          
+          Compress-Archive -Path "$dist/*" -DestinationPath "Guitarfish-0.4.0-$env:BUILD_NAME-Windows-x64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Guitarfish-0.4.0-${{ matrix.name }}-Windows-x64
+          path: Guitarfish-0.4.0-${{ matrix.name }}-Windows-x64.zip
+          if-no-files-found: error

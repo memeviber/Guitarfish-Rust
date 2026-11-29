@@ -1,0 +1,501 @@
+//! Guitarfish native Rust UCI executable.
+//! All runtime move generation and neural inference are native: no Python/JIT.
+mod eval_stack;
+mod features;
+mod model;
+mod search;
+mod see;
+mod simd;
+
+use cozy_chess::util::{display_uci_move, parse_uci_move};
+use cozy_chess::{Board, Color};
+use model::Model;
+use search::{Limits, Table};
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc,
+};
+use std::thread;
+
+const VERSION: &str = "0.4.0-rust";
+
+fn say(text: impl AsRef<str>) {
+    println!("{}", text.as_ref());
+    let _ = io::stdout().flush();
+}
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+fn variant_by_exe() -> &'static str {
+    let stem = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    if stem.contains("sf12") || stem.contains("stock") {
+        "sf12"
+    } else if stem.contains("v9") {
+        "v9"
+    } else {
+        "v64"
+    }
+}
+fn file_for_variant(variant: &str) -> &'static str {
+    match variant.to_ascii_lowercase().as_str() {
+        "sf12" | "stock12" | "stockfish12" => "stockfish12.gfnet",
+        "v9" | "v9-evo" | "guitarfish_v9" => "guitarfish_v9.gfnet",
+        _ => "guitarfish_v64.gfnet",
+    }
+}
+fn resolve_path(path: &str) -> PathBuf {
+    let p = PathBuf::from(path);
+    if p.is_absolute() && p.is_file() {
+        return p;
+    }
+    if p.is_file() {
+        return p;
+    }
+    exe_dir().join(path)
+}
+fn default_model(variant: &str) -> PathBuf {
+    resolve_path(&format!("models/{}", file_for_variant(variant)))
+}
+fn parse_args() -> (String, Option<String>) {
+    let mut variant = variant_by_exe().to_string();
+    let mut eval_file = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--model" => {
+                if let Some(value) = args.next() {
+                    variant = value;
+                }
+            }
+            "--eval" | "--network" => eval_file = args.next(),
+            "--help" | "-h" => {
+                eprintln!("Guitarfish native UCI {VERSION}\n  --model sf12|v64|v9\n  --eval PATH.gfnet\nUse engine.exe beside models/ directory. UCI EvalFile can switch model.");
+                std::process::exit(0);
+            }
+            _ => eprintln!("Unknown argument: {arg}"),
+        }
+    }
+    (variant, eval_file)
+}
+fn parse_position(command: &str) -> Result<(Board, Vec<u64>), String> {
+    let args: Vec<&str> = command.split_whitespace().collect();
+    if args.len() < 2 {
+        return Err("Expected position startpos|fen".into());
+    }
+    let mut i = 2;
+    let mut board = if args[1] == "startpos" {
+        Board::default()
+    } else if args[1] == "fen" {
+        let mut fen = Vec::new();
+        while i < args.len() && args[i] != "moves" {
+            fen.push(args[i]);
+            i += 1;
+        }
+        if fen.len() < 4 {
+            return Err("FEN requires at least four fields".into());
+        }
+        if fen.len() == 4 {
+            fen.push("0");
+            fen.push("1");
+        } else if fen.len() == 5 {
+            fen.push("1");
+        }
+        fen.join(" ")
+            .parse::<Board>()
+            .map_err(|e| format!("FEN: {e}"))?
+    } else {
+        return Err("Expected position startpos|fen".into());
+    };
+    if i < args.len() && args[i] == "moves" {
+        i += 1;
+    } else if i < args.len() {
+        return Err("Unexpected token after FEN".into());
+    }
+    let mut hashes = vec![search::repetition_key(&board)];
+    for move_str in &args[i..] {
+        let mv =
+            parse_uci_move(&board, move_str).map_err(|_| format!("Bad UCI move: {move_str}"))?;
+        if !board.is_legal(mv) {
+            return Err(format!("Illegal move: {move_str}"));
+        }
+        board.play_unchecked(mv);
+        hashes.push(search::repetition_key(&board));
+    }
+    Ok((board, hashes))
+}
+fn option_parts(cmd: &str) -> Option<(String, String)> {
+    let v = cmd.trim().strip_prefix("setoption")?.trim();
+    let v = v.strip_prefix("name ")?;
+    let (name, value) = v.split_once(" value ").unwrap_or((v, ""));
+    Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
+}
+fn parse_go(cmd: &str, board: &Board, overhead: u64) -> Limits {
+    let mut l = Limits::default();
+    let mut wtime = None;
+    let mut btime = None;
+    let mut winc = 0u64;
+    let mut binc = 0u64;
+    let mut movestogo = 0u64;
+    let args: Vec<&str> = cmd.split_whitespace().collect();
+    let mut i = 1;
+    while i < args.len() {
+        let name = args[i];
+        if name == "infinite" {
+            l.infinite = true;
+            i += 1;
+            continue;
+        }
+        if name == "ponder" {
+            l.infinite = true;
+            i += 1;
+            continue;
+        }
+        if name == "searchmoves" {
+            i += 1;
+            let mut root = Vec::new();
+            while i < args.len() {
+                if [
+                    "wtime",
+                    "btime",
+                    "winc",
+                    "binc",
+                    "movestogo",
+                    "depth",
+                    "nodes",
+                    "mate",
+                    "movetime",
+                    "infinite",
+                    "ponder",
+                    "searchmoves",
+                ]
+                .contains(&args[i])
+                {
+                    break;
+                }
+                if let Ok(m) = parse_uci_move(board, args[i]) {
+                    if board.is_legal(m) && !root.contains(&m) {
+                        root.push(m);
+                    }
+                }
+                i += 1;
+            }
+            l.root_moves = Some(root);
+            continue;
+        }
+        if i + 1 >= args.len() {
+            break;
+        }
+        let value = args[i + 1].parse::<u64>().unwrap_or(0);
+        match name {
+            "depth" => l.depth = Some(value.clamp(1, 126) as u8),
+            "mate" => l.depth = Some(value.saturating_mul(2).clamp(1, 126) as u8),
+            "movetime" => l.movetime_ms = Some(value.saturating_sub(overhead).clamp(1, 86_400_000)),
+            "nodes" => l.nodes = Some(value.max(1)),
+            "wtime" => wtime = Some(value),
+            "btime" => btime = Some(value),
+            "winc" => winc = value,
+            "binc" => binc = value,
+            "movestogo" => movestogo = value,
+            _ => (),
+        }
+        i += 2;
+    }
+    if l.movetime_ms.is_none() && !l.infinite {
+        let remaining = if board.side_to_move() == Color::White {
+            wtime
+        } else {
+            btime
+        };
+        let increment = if board.side_to_move() == Color::White {
+            winc
+        } else {
+            binc
+        };
+        if let Some(rem) = remaining {
+            let (soft, hard) = search::clock_budget(
+                rem.min(86_400_000),
+                increment.min(86_400_000),
+                overhead,
+                movestogo,
+            );
+            l.soft_ms = Some(soft);
+            l.hard_ms = Some(hard);
+        }
+    }
+    l
+}
+fn perft(board: &Board, depth: u8) -> u64 {
+    if depth == 0 {
+        return 1;
+    }
+    if depth == 1 {
+        let mut nodes = 0;
+        board.generate_moves(|moves| {
+            nodes += moves.len() as u64;
+            false
+        });
+        return nodes;
+    }
+    let mut total = 0;
+    board.generate_moves(|moves| {
+        for mv in moves {
+            let mut child = board.clone();
+            child.play_unchecked(mv);
+            total += perft(&child, depth - 1);
+        }
+        false
+    });
+    total
+}
+fn perft_command(board: &Board, depth: u8) {
+    let mut total = 0u64;
+    board.generate_moves(|moves| {
+        for mv in moves {
+            let mut b = board.clone();
+            b.play_unchecked(mv);
+            let nodes = perft(&b, depth.saturating_sub(1));
+            say(format!("{}: {}", display_uci_move(board, mv), nodes));
+            total += nodes;
+        }
+        false
+    });
+    say(format!("Nodes searched: {total}"));
+}
+fn main() {
+    // Windows main-thread stack can be small. Search uses fixed per-node move
+    // buffers, so explicitly reserve enough stack for MAX_PLY + verification.
+    std::thread::Builder::new()
+        .name("guitarfish-controller".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run)
+        .expect("start controller")
+        .join()
+        .expect("controller failed");
+}
+fn run() {
+    search::initialize();
+    let (mut variant, eval_arg) = parse_args();
+    let initial = eval_arg
+        .as_deref()
+        .map(resolve_path)
+        .unwrap_or_else(|| default_model(&variant));
+    let mut eval_file = initial.to_string_lossy().to_string();
+    let mut model = match Model::load(&initial) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("ERROR loading NNUE: {e}\nModel expected at {}. Run tools/convert_networks.py if needed.",initial.display());
+            std::process::exit(1);
+        }
+    };
+    let mut board = Board::default();
+    let mut hashes = vec![search::repetition_key(&board)];
+    let mut hash_mb = 256usize;
+    let mut overhead = 100u64;
+    let mut selective = true;
+    let mut tt = Table::new(hash_mb);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = mpsc::channel::<String>();
+    let input_stop = stop.clone();
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        for item in stdin.lock().lines() {
+            match item {
+                Ok(line) => {
+                    let trimmed = line.trim();
+                    // Reader, not the search loop, owns the stop flag. This is
+                    // robust even when GUI queues 'go infinite', 'stop' or
+                    // 'quit' before the controller has consumed 'go'.
+                    if trimmed == "go" || trimmed.starts_with("go ") {
+                        input_stop.store(false, Ordering::Relaxed);
+                    } else if trimmed == "stop" || trimmed == "quit" {
+                        input_stop.store(true, Ordering::Relaxed);
+                    }
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    for command in rx {
+        let cmd = command.trim();
+        if cmd.is_empty() {
+            continue;
+        }
+        if cmd == "quit" {
+            break;
+        }
+        if cmd == "uci" {
+            say(format!(
+                "id name Guitarfish Rust {VERSION} [{}]",
+                model.name()
+            ));
+            say("id author Guitarfish Project");
+            say("option name Hash type spin default 256 min 1 max 4096");
+            say("option name Threads type spin default 1 min 1 max 1");
+            say("option name Move Overhead type spin default 100 min 0 max 5000");
+            say("option name Ponder type check default false");
+            say("option name Selective type check default true");
+            say("option name Clear Hash type button");
+            say(format!(
+                "option name EvalFile type string default {}",
+                eval_file
+            ));
+            say(format!(
+                "option name EvalModel type combo default {} var v64 var sf12 var v9",
+                variant
+            ));
+            say("uciok");
+        } else if cmd == "isready" {
+            say("readyok");
+        } else if cmd == "ucinewgame" {
+            tt.clear();
+            board = Board::default();
+            hashes = vec![search::repetition_key(&board)];
+        } else if cmd.starts_with("setoption ") {
+            if let Some((name, value)) = option_parts(cmd) {
+                match name.as_str() {
+                    "hash" => {
+                        if let Ok(v) = value.parse::<usize>() {
+                            hash_mb = v.clamp(1, 4096);
+                            tt = Table::new(hash_mb);
+                            say(format!("info string Hash {} MB", hash_mb));
+                        }
+                    }
+                    "threads" => {
+                        if value != "1" {
+                            say("info string This build supports Threads=1 only");
+                        }
+                    }
+                    "clear hash" => tt.clear(),
+                    "selective" => {
+                        selective = value.eq_ignore_ascii_case("true");
+                        tt.clear();
+                    }
+                    "move overhead" => {
+                        if let Ok(v) = value.parse::<u64>() {
+                            overhead = v.min(5000);
+                        }
+                    }
+                    "ponder" => {
+                        if value.eq_ignore_ascii_case("true") {
+                            say("info string Ponder not supported; option remains false");
+                        }
+                    }
+                    "evalmodel" | "evalfile" => {
+                        let path = if name == "evalmodel" {
+                            default_model(&value)
+                        } else if value.eq_ignore_ascii_case("default") {
+                            default_model(&variant)
+                        } else {
+                            resolve_path(&value)
+                        };
+                        match Model::load(&path) {
+                            Ok(next) => {
+                                model = next;
+                                eval_file = path.to_string_lossy().to_string();
+                                tt.clear();
+                                if name == "evalmodel" {
+                                    variant = value.clone();
+                                }
+                                say(format!(
+                                    "info string Loaded {} ({})",
+                                    model.name(),
+                                    eval_file
+                                ));
+                            }
+                            Err(e) => say(format!(
+                                "info string EvalFile error, previous model retained: {e}"
+                            )),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        } else if cmd.starts_with("position ") {
+            match parse_position(cmd) {
+                Ok((next, history)) => {
+                    board = next;
+                    hashes = history;
+                }
+                Err(e) => say(format!("info string position error: {e}")),
+            }
+        } else if cmd.starts_with("go ") || cmd == "go" {
+            if let Some(rest) = cmd.strip_prefix("go perft ") {
+                if let Ok(d) = rest.parse::<u8>() {
+                    perft_command(&board, d.clamp(1, 7));
+                }
+                continue;
+            }
+            let mut limits = parse_go(cmd, &board, overhead);
+            limits.selective = selective;
+            let _ = search::think(&model, &mut tt, &board, &hashes, limits, &stop);
+        } else if cmd == "stop" || cmd == "ponderhit" {
+            // The stdin reader sets the stop flag while search is running.
+        } else if cmd == "d" {
+            say(format!("info string FEN {}", board));
+        } else if cmd == "eval" {
+            let mut stack = eval_stack::EvalStack::new(&model);
+            stack.sync(&board, 0, &model);
+            say(format!(
+                "info string NNUE {}: {} cp",
+                model.name(),
+                stack.eval(&board, 0, &model)
+            ));
+        } else if cmd == "bench" {
+            say(format!(
+                "info string {}: NNUE {}; please run 'go depth N' for benchmarking",
+                VERSION,
+                model.name()
+            ));
+        } else {
+            say(format!("info string Unknown command: {cmd}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn perft_basics() {
+        let start = Board::default();
+        assert_eq!(perft(&start, 1), 20);
+        assert_eq!(perft(&start, 2), 400);
+        assert_eq!(perft(&start, 3), 8902);
+        assert_eq!(perft(&start, 4), 197281);
+    }
+    #[test]
+    fn perft_kiwipete() {
+        let b: Board = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+            .parse()
+            .unwrap();
+        assert_eq!(perft(&b, 1), 48);
+        assert_eq!(perft(&b, 2), 2039);
+        assert_eq!(perft(&b, 3), 97862);
+    }
+    #[test]
+    fn uci_castling_and_ep() {
+        let (b, h) =
+            parse_position("position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1").unwrap();
+        assert_eq!(h.len(), 8);
+        assert_eq!(b.side_to_move(), Color::Black);
+        assert!(parse_position("position startpos moves e2e5").is_err());
+    }
+    #[test]
+    fn clock_go_limits() {
+        let b = Board::default();
+        let l = parse_go("go wtime 5000 btime 5000 winc 2000 binc 2000", &b, 100);
+        assert!(l.soft_ms.unwrap() <= l.hard_ms.unwrap());
+        assert!(l.hard_ms.unwrap() < 2000);
+    }
+}
