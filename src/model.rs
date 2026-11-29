@@ -4,6 +4,8 @@ use crate::simd::{dot_f32, dot_u8_i8};
 use std::fs;
 use std::path::Path;
 
+const EMBEDDED_V9_NET: &[u8] = include_bytes!("..\\models\\guitarfish_v9.gfnet");
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Sf12,
@@ -34,14 +36,14 @@ pub enum Model {
         scale: f32,
     },
     V9 {
-        ft_bias: Vec<f32>,
-        ft: Vec<f32>,
-        h1_bias: Vec<f32>,
-        h1: Vec<f32>,
-        h2_bias: Vec<f32>,
-        h2: Vec<f32>,
-        out_bias: Vec<f32>,
-        out: Vec<f32>,
+        ft_bias: Vec<i16>,
+        ft: Vec<i16>,
+        h1_bias: Vec<i32>,
+        h1: Vec<i8>,
+        h2_bias: Vec<i32>,
+        h2: Vec<i8>,
+        out_bias: Vec<i32>,
+        out: Vec<i8>,
         scale: f32,
     },
 }
@@ -98,11 +100,36 @@ impl<'a> Reader<'a> {
 
 impl Model {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some(s) = path.to_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("default")
+                || trimmed.eq_ignore_ascii_case("embedded")
+                || trimmed == "<empty>"
+            {
+                return Self::from_bytes(EMBEDDED_V9_NET);
+            }
+            let clean = Path::new(trimmed);
+            return if clean.is_file() {
+                let data = fs::read(clean).map_err(|e| format!("{}: {e}", clean.display()))?;
+                Self::from_bytes(&data)
+            } else {
+                Err(format!("EvalFile not found: {}", clean.display()))
+            };
+        }
+        if path.is_file() {
+            let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Self::from_bytes(&data)
+        } else {
+            Err(format!("EvalFile not found: {}", path.display()))
+        }
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, String> {
         if data.len() > 68_000_000 {
             return Err("Network exceeds 68 MB limit".into());
         }
-        let mut r = Reader { buf: &data, pos: 0 };
+        let mut r = Reader { buf: data, pos: 0 };
         if r.bytes(8)? != b"GFNETV01" {
             return Err("Bad .gfnet magic".into());
         }
@@ -153,14 +180,14 @@ impl Model {
                 }
             }
             (3, 12288, 512) => {
-                let ft_bias = r.fvec(512)?;
-                let ft = r.fvec(12288 * 512)?;
-                let h1_bias = r.fvec(32)?;
-                let h1 = r.fvec(32 * 1024)?;
-                let h2_bias = r.fvec(16)?;
-                let h2 = r.fvec(16 * 32)?;
-                let out_bias = r.fvec(8)?;
-                let out = r.fvec(8 * 48)?;
+                let ft_bias = r.i16vec(512)?;
+                let ft = r.i16vec(12288 * 512)?;
+                let h1_bias = r.i32vec(32)?;
+                let h1 = r.i8vec(32 * 1024)?;
+                let h2_bias = r.i32vec(16)?;
+                let h2 = r.i8vec(16 * 32)?;
+                let out_bias = r.i32vec(8)?;
+                let out = r.i8vec(8 * 48)?;
                 Model::V9 {
                     ft_bias,
                     ft,
@@ -206,33 +233,34 @@ impl Model {
         match self.kind() {
             Kind::Sf12 => "Stockfish 12 HalfKP",
             Kind::V64 => "Guitarfish V6.4 KingIn",
-            Kind::V9 => "Guitarfish V9-EVO",
+            Kind::V9 => "Guitarfish V9-EVO Int",
         }
     }
 
     pub fn row_i16(&self, idx: usize) -> &[i16] {
         match self {
             Model::Sf12 { ft, .. } => &ft[idx * 256..(idx + 1) * 256],
+            Model::V9 { ft, .. } => &ft[idx * 512..(idx + 1) * 512],
             _ => unreachable!(),
         }
     }
     pub fn row_f32(&self, idx: usize) -> &[f32] {
         match self {
             Model::V64 { ft, .. } => &ft[idx * 1024..(idx + 1) * 1024],
-            Model::V9 { ft, .. } => &ft[idx * 512..(idx + 1) * 512],
             _ => unreachable!(),
         }
     }
     pub fn initialize(&self, accf: &mut [f32], acci: &mut [i32]) {
         match self {
-            Model::Sf12 { ft_bias, .. } => {
+            Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
+                let w = ft_bias.len();
                 for p in 0..2 {
-                    for j in 0..256 {
-                        acci[p * 256 + j] = ft_bias[j] as i32;
+                    for j in 0..w {
+                        acci[p * w + j] = ft_bias[j] as i32;
                     }
                 }
             }
-            Model::V64 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
+            Model::V64 { ft_bias, .. } => {
                 let w = ft_bias.len();
                 for p in 0..2 {
                     accf[p * w..(p + 1) * w].copy_from_slice(ft_bias);
@@ -316,31 +344,44 @@ impl Model {
                 scale,
                 ..
             } => {
-                // Important: V9 applies SCReLU to each 512-wide perspective, not pairwise.
-                let mut act = [0f32; 1024];
+                // QA = 255 -> clamp(0, 255)^2 >> 9 maps to [0, 127] (255^2 / 512 = 127.002),
+                // keeping all u8 activations <= 127 for AVX2 vpmaddubsw safety.
+                let mut act = [0u8; 1024];
                 for p in 0..2 {
                     for j in 0..512 {
-                        let x = floats[(stm ^ p) * 512 + j].clamp(0.0, 1.0);
-                        act[p * 512 + j] = x * x;
+                        let x = ints[(stm ^ p) * 512 + j].clamp(0, 255) as u32;
+                        act[p * 512 + j] = ((x * x) >> 9) as u8;
                     }
                 }
-                let mut hidden = [0f32; 48];
+
+                let mut hidden = [0u8; 48];
+                let (h1_slice, h2_slice) = hidden.split_at_mut(32);
+
+                // Layer 1: QH1 = 64 -> >> 6 yields scale 127.
                 for o in 0..32 {
-                    let v = h1_bias[o] + dot_f32(&h1[o * 1024..(o + 1) * 1024], &act);
-                    let c = v.clamp(0.0, 1.0);
-                    hidden[o] = c * c;
+                    let sum = h1_bias[o] + dot_u8_i8(&act, &h1[o * 1024..(o + 1) * 1024]);
+                    let c = (sum >> 6).clamp(0, 127) as u32;
+                    h1_slice[o] = ((c * c) / 127) as u8;
                 }
+
+                // Layer 2: QH2 = 32 -> >> 5 yields scale 127.
                 for o in 0..16 {
-                    let v = h2_bias[o] + dot_f32(&h2[o * 32..(o + 1) * 32], &hidden[..32]);
-                    let c = v.clamp(0.0, 1.0);
-                    hidden[32 + o] = c * c;
+                    let sum = h2_bias[o] + dot_u8_i8(h1_slice, &h2[o * 32..(o + 1) * 32]);
+                    let c = (sum >> 5).clamp(0, 127) as u32;
+                    h2_slice[o] = ((c * c) / 127) as u8;
                 }
+
+                // Output layer: 8 buckets, 48-element scalar dot product (avoids 32-byte alignment assumptions).
                 let bucket = ((piece_count.saturating_sub(1)) / 4).min(7);
                 let mut value = out_bias[bucket];
+                let out_row = &out[bucket * 48..(bucket + 1) * 48];
                 for i in 0..48 {
-                    value += out[bucket * 48 + i] * hidden[i];
+                    value += (out_row[i] as i32) * (hidden[i] as i32);
                 }
-                ((value * scale) as i32).clamp(-28000, 28000)
+
+                // Pure integer rescaling: header scale = wdl_scale / q_out; hidden scale = 127.
+                let s_fixed = (scale * 1024.0).round() as i64;
+                (((value as i64 * s_fixed) / (127 * 1024)) as i32).clamp(-28000, 28000)
             }
         }
     }

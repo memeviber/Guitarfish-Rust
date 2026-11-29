@@ -14,15 +14,16 @@ pub struct Frame {
 }
 impl Frame {
     fn new(width: usize, kind: Kind) -> Self {
+        let uses_int = matches!(kind, Kind::Sf12 | Kind::V9);
         Self {
             feats: [Vec::with_capacity(256), Vec::with_capacity(256)],
             board: None,
-            float: if kind == Kind::Sf12 {
+            float: if uses_int {
                 Vec::new()
             } else {
                 vec![0.0; 2 * width]
             },
-            integer: if kind == Kind::Sf12 {
+            integer: if uses_int {
                 vec![0; 2 * width]
             } else {
                 Vec::new()
@@ -64,18 +65,10 @@ impl EvalStack {
             for view in 0..2 {
                 for &feat in &frame.feats[view] {
                     let i = feat as usize;
-                    if model.kind() == Kind::Sf12 {
-                        let row = model.row_i16(i);
-                        let acc = &mut frame.integer[view * width..(view + 1) * width];
-                        for j in 0..width {
-                            acc[j] += row[j] as i32;
-                        }
-                    } else {
-                        let row = model.row_f32(i);
-                        let acc = &mut frame.float[view * width..(view + 1) * width];
-                        for j in 0..width {
-                            acc[j] += row[j];
-                        }
+                    let row = model.row_f32(i);
+                    let acc = &mut frame.float[view * width..(view + 1) * width];
+                    for j in 0..width {
+                        acc[j] += row[j];
                     }
                 }
             }
@@ -84,11 +77,7 @@ impl EvalStack {
         let (previous, rest) = self.frames.split_at_mut(ply);
         let parent = &previous[ply - 1];
         let current = &mut rest[0];
-        if model.kind() == Kind::Sf12 {
-            current.integer.copy_from_slice(&parent.integer);
-        } else {
-            current.float.copy_from_slice(&parent.float);
-        }
+        current.float.copy_from_slice(&parent.float);
         for view in 0..2 {
             let old = &parent.feats[view];
             let new = &current.feats[view];
@@ -97,34 +86,18 @@ impl EvalStack {
             while oi < old.len() || ni < new.len() {
                 if ni == new.len() || (oi < old.len() && old[oi] < new[ni]) {
                     let i = old[oi] as usize;
-                    if model.kind() == Kind::Sf12 {
-                        let row = model.row_i16(i);
-                        let a = &mut current.integer[view * width..(view + 1) * width];
-                        for j in 0..width {
-                            a[j] -= row[j] as i32;
-                        }
-                    } else {
-                        let row = model.row_f32(i);
-                        let a = &mut current.float[view * width..(view + 1) * width];
-                        for j in 0..width {
-                            a[j] -= row[j];
-                        }
+                    let row = model.row_f32(i);
+                    let a = &mut current.float[view * width..(view + 1) * width];
+                    for j in 0..width {
+                        a[j] -= row[j];
                     }
                     oi += 1;
                 } else if oi == old.len() || new[ni] < old[oi] {
                     let i = new[ni] as usize;
-                    if model.kind() == Kind::Sf12 {
-                        let row = model.row_i16(i);
-                        let a = &mut current.integer[view * width..(view + 1) * width];
-                        for j in 0..width {
-                            a[j] += row[j] as i32;
-                        }
-                    } else {
-                        let row = model.row_f32(i);
-                        let a = &mut current.float[view * width..(view + 1) * width];
-                        for j in 0..width {
-                            a[j] += row[j];
-                        }
+                    let row = model.row_f32(i);
+                    let a = &mut current.float[view * width..(view + 1) * width];
+                    for j in 0..width {
+                        a[j] += row[j];
                     }
                     ni += 1;
                 } else {
@@ -141,11 +114,7 @@ impl EvalStack {
         let current = &mut rest[0];
         let parent = previous.last().filter(|f| f.board.is_some());
         if let Some(p) = parent {
-            if kind == Kind::Sf12 {
-                current.integer.copy_from_slice(&p.integer);
-            } else {
-                current.float.copy_from_slice(&p.float);
-            }
+            current.integer.copy_from_slice(&p.integer);
         }
         let types = if kind == Kind::Sf12 { 5 } else { 6 };
         for view in 0..2 {
@@ -155,13 +124,10 @@ impl EvalStack {
                 .filter(|b| features::simple_context(b, kind, view) == context);
             if parent_board.is_none() {
                 match model {
-                    Model::Sf12 { ft_bias, .. } => {
+                    Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
                         for j in 0..width {
                             current.integer[view * width + j] = ft_bias[j] as i32;
                         }
-                    }
-                    Model::V9 { ft_bias, .. } => {
-                        current.float[view * width..(view + 1) * width].copy_from_slice(ft_bias)
                     }
                     _ => unreachable!(),
                 }
@@ -190,29 +156,15 @@ impl EvalStack {
                             let sq = changed.trailing_zeros() as usize;
                             changed &= changed - 1;
                             let i = features::simple_index(kind, view, context, c, ty, sq);
-                            if kind == Kind::Sf12 {
-                                let row = model.row_i16(i);
-                                let a = &mut current.integer[view * width..(view + 1) * width];
-                                if add {
-                                    for (x, &w) in a.iter_mut().zip(row) {
-                                        *x += w as i32;
-                                    }
-                                } else {
-                                    for (x, &w) in a.iter_mut().zip(row) {
-                                        *x -= w as i32;
-                                    }
+                            let row = model.row_i16(i);
+                            let a = &mut current.integer[view * width..(view + 1) * width];
+                            if add {
+                                for (x, &w) in a.iter_mut().zip(row) {
+                                    *x += w as i32;
                                 }
                             } else {
-                                let row = model.row_f32(i);
-                                let a = &mut current.float[view * width..(view + 1) * width];
-                                if add {
-                                    for (x, &w) in a.iter_mut().zip(row) {
-                                        *x += w;
-                                    }
-                                } else {
-                                    for (x, &w) in a.iter_mut().zip(row) {
-                                        *x -= w;
-                                    }
+                                for (x, &w) in a.iter_mut().zip(row) {
+                                    *x -= w as i32;
                                 }
                             }
                         }
@@ -288,28 +240,30 @@ mod tests {
         }
     }
     fn synthetic_v9() -> Model {
-        let mut ft = vec![0.0; 12288 * 512];
+        let mut ft = vec![0i16; 12288 * 512];
         for i in 0..12288 {
-            ft[i * 512] = ((i % 31) as f32 - 15.0) / 4096.0;
-            ft[i * 512 + 1] = ((i % 13) as f32 - 6.0) / 4096.0;
+            ft[i * 512] = (i % 31) as i16 - 15;
+            ft[i * 512 + 1] = (i % 13) as i16 - 6;
         }
-        let mut h1 = vec![0.0; 32 * 1024];
-        h1[0] = 1.0;
-        h1[512] = 0.5;
-        let mut out = vec![0.0; 8 * 48];
+        let mut h1 = vec![0i8; 32 * 1024];
+        h1[0] = 64;   // 1.0 * 64
+        h1[512] = 32; // 0.5 * 64
+        let mut out = vec![0i8; 8 * 48];
         for h in 0..8 {
-            out[h * 48] = 1.0;
+            out[h * 48] = 64; // 1.0 * 64
         }
         Model::V9 {
-            ft_bias: vec![0.3; 512],
+            ft_bias: vec![77; 512],   // ~0.3 * 255
             ft,
-            h1_bias: vec![0.1; 32],
+            h1_bias: vec![813; 32],   // ~0.1 * 127 * 64
             h1,
-            h2_bias: vec![0.0; 16],
-            h2: vec![0.0; 16 * 32],
-            out_bias: (0..8).map(|h| h as f32 * 0.01).collect(),
+            h2_bias: vec![0; 16],
+            h2: vec![0; 16 * 32],
+            out_bias: (0..8)
+                .map(|h| (h as f32 * 0.01 * 127.0 * 64.0).round() as i32)
+                .collect(),
             out,
-            scale: 400.0,
+            scale: 400.0 / 64.0,
         }
     }
     fn check_line(model: &Model, fen: &str, moves: &[&str]) {
@@ -325,7 +279,7 @@ mod tests {
             fresh.sync(&b, 0, model);
             let a = &stack.frames[i + 1];
             let r = &fresh.frames[0];
-            if model.kind() == Kind::Sf12 {
+            if matches!(model.kind(), Kind::Sf12 | Kind::V9) {
                 assert_eq!(a.integer, r.integer, "{text}");
             } else {
                 assert!(
@@ -382,19 +336,34 @@ mod tests {
         st.sync(&b, 0, &model);
         let mut features = [Vec::new(), Vec::new()];
         crate::features::extract(&b, Kind::V9, &mut features);
-        let Model::V9 { ft, ft_bias, .. } = &model else {
+        let Model::V9 {
+            ft,
+            ft_bias,
+            h1_bias,
+            out_bias,
+            scale,
+            ..
+        } = &model
+        else {
             unreachable!()
         };
-        let x: Vec<f32> = features
+        let act: Vec<i32> = features
             .iter()
             .map(|f| {
-                f.iter()
-                    .fold(ft_bias[0], |v, &id| v + ft[id as usize * 512])
+                let acc = f
+                    .iter()
+                    .fold(ft_bias[0] as i32, |v, &id| v + ft[id as usize * 512] as i32);
+                let x = acc.clamp(0, 255) as u32;
+                ((x * x) >> 9) as i32
             })
             .collect();
-        let z = 0.1 + x[0].clamp(0.0, 1.0).powi(2) + 0.5 * x[1].clamp(0.0, 1.0).powi(2);
-        let expected = ((z.clamp(0.0, 1.0).powi(2) + 0.07) * 400.0) as i32;
-        assert!((st.eval(&b, 0, &model) - expected).abs() <= 1);
+        let sum_h1 = h1_bias[0] + 64 * act[0] + 32 * act[1];
+        let c = (sum_h1 >> 6).clamp(0, 127) as u32;
+        let hid0 = ((c * c) / 127) as i32;
+        let val = out_bias[7] + 64 * hid0;
+        let s_fixed = (scale * 1024.0).round() as i64;
+        let expected = ((val as i64 * s_fixed) / (127 * 1024)) as i32;
+        assert_eq!(st.eval(&b, 0, &model), expected);
     }
     #[test]
     fn accumulator_increment_matches_refresh() {
