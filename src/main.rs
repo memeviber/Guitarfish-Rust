@@ -1,5 +1,4 @@
 //! Guitarfish native Rust UCI executable.
-//! All runtime move generation and neural inference are native: no Python/JIT.
 mod eval_stack;
 mod features;
 mod model;
@@ -25,12 +24,14 @@ fn say(text: impl AsRef<str>) {
     println!("{}", text.as_ref());
     let _ = io::stdout().flush();
 }
+
 fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."))
 }
+
 fn variant_by_exe() -> &'static str {
     let stem = std::env::current_exe()
         .ok()
@@ -38,32 +39,145 @@ fn variant_by_exe() -> &'static str {
         .unwrap_or_default();
     if stem.contains("sf12") || stem.contains("stock") {
         "sf12"
-    } else if stem.contains("v9") {
-        "v9"
-    } else {
+    } else if stem.contains("v64") {
         "v64"
+    } else {
+        "v9"
     }
 }
+
 fn file_for_variant(variant: &str) -> &'static str {
     match variant.to_ascii_lowercase().as_str() {
         "sf12" | "stock12" | "stockfish12" => "stockfish12.gfnet",
-        "v9" | "v9-evo" | "guitarfish_v9" => "guitarfish_v9.gfnet",
+        "v64" | "guitarfish_v64" => "guitarfish_v64.gfnet",
         _ => "guitarfish_v9.gfnet",
     }
 }
-fn resolve_path(path: &str) -> PathBuf {
-    let p = PathBuf::from(path);
-    if p.is_absolute() && p.is_file() {
-        return p;
+
+fn scan_dir_for_gfnet(dir: &Path, keyword: &str) -> Option<PathBuf> {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut fallback = None;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gfnet"))
+            {
+                let name = p
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase();
+                if !keyword.is_empty() && name.contains(&keyword.to_lowercase()) {
+                    return Some(p);
+                }
+                if fallback.is_none() {
+                    fallback = Some(p);
+                }
+            }
+        }
+        return fallback;
     }
+    None
+}
+
+/// Smart resolution on disk:
+/// 1. Direct path / with .gfnet appended
+/// 2. Relative to exe_dir / with .gfnet appended
+/// 3. Inside models/ subfolder (both current dir and exe_dir)
+/// 4. Auto-discover any .gfnet in current dir, exe_dir, or models/
+/// 5. Fallback to "embedded"
+fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("embedded")
+        || trimmed == "<empty>"
+    {
+        return PathBuf::from("embedded");
+    }
+
+    let p = PathBuf::from(trimmed);
     if p.is_file() {
         return p;
     }
-    exe_dir().join(path)
+
+    // Try appending .gfnet if user omitted extension
+    if p.extension().is_none() {
+        let with_ext = p.with_extension("gfnet");
+        if with_ext.is_file() {
+            return with_ext;
+        }
+    }
+
+    // Check relative to executable directory
+    let from_exe = exe_dir().join(trimmed);
+    if from_exe.is_file() {
+        return from_exe;
+    }
+    if from_exe.extension().is_none() {
+        let with_ext = from_exe.with_extension("gfnet");
+        if with_ext.is_file() {
+            return with_ext;
+        }
+    }
+
+    // Check in candidate directories
+    let candidate_dirs = [
+        PathBuf::from("."),
+        exe_dir(),
+        PathBuf::from("models"),
+        exe_dir().join("models"),
+    ];
+
+    if let Some(fname) = p.file_name() {
+        for dir in &candidate_dirs {
+            let candidate = dir.join(fname);
+            if candidate.is_file() {
+                return candidate;
+            }
+            let candidate_ext = candidate.with_extension("gfnet");
+            if candidate_ext.is_file() {
+                return candidate_ext;
+            }
+        }
+    }
+
+    // Auto-discover any .gfnet file matching variant, then any .gfnet at all
+    for dir in &candidate_dirs {
+        if let Some(found) = scan_dir_for_gfnet(dir, variant) {
+            say(format!(
+                "info string Auto-discovered NNUE: {}",
+                found.display()
+            ));
+            return found;
+        }
+    }
+    for dir in &candidate_dirs {
+        if let Some(found) = scan_dir_for_gfnet(dir, "") {
+            say(format!(
+                "info string Auto-discovered NNUE: {}",
+                found.display()
+            ));
+            return found;
+        }
+    }
+
+    // If no file exists on disk, safely fall back to embedded network
+    PathBuf::from("embedded")
 }
+
 fn default_model(variant: &str) -> PathBuf {
-    resolve_path(&format!("models/{}", file_for_variant(variant)))
+    if variant.eq_ignore_ascii_case("v9")
+        || variant.eq_ignore_ascii_case("v9-evo")
+        || variant.eq_ignore_ascii_case("guitarfish_v9")
+    {
+        return PathBuf::from("embedded");
+    }
+    let expected = file_for_variant(variant);
+    resolve_model_path(expected, variant)
 }
+
 fn parse_args() -> (String, Option<String>) {
     let mut variant = variant_by_exe().to_string();
     let mut eval_file = None;
@@ -85,6 +199,7 @@ fn parse_args() -> (String, Option<String>) {
     }
     (variant, eval_file)
 }
+
 fn parse_position(command: &str) -> Result<(Board, Vec<u64>), String> {
     let args: Vec<&str> = command.split_whitespace().collect();
     if args.len() < 2 {
@@ -131,12 +246,14 @@ fn parse_position(command: &str) -> Result<(Board, Vec<u64>), String> {
     }
     Ok((board, hashes))
 }
+
 fn option_parts(cmd: &str) -> Option<(String, String)> {
     let v = cmd.trim().strip_prefix("setoption")?.trim();
     let v = v.strip_prefix("name ")?;
     let (name, value) = v.split_once(" value ").unwrap_or((v, ""));
     Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
 }
+
 fn parse_go(cmd: &str, board: &Board, overhead: u64) -> Limits {
     let mut l = Limits::default();
     let mut wtime = None;
@@ -148,12 +265,7 @@ fn parse_go(cmd: &str, board: &Board, overhead: u64) -> Limits {
     let mut i = 1;
     while i < args.len() {
         let name = args[i];
-        if name == "infinite" {
-            l.infinite = true;
-            i += 1;
-            continue;
-        }
-        if name == "ponder" {
+        if name == "infinite" || name == "ponder" {
             l.infinite = true;
             i += 1;
             continue;
@@ -232,6 +344,7 @@ fn parse_go(cmd: &str, board: &Board, overhead: u64) -> Limits {
     }
     l
 }
+
 fn perft(board: &Board, depth: u8) -> u64 {
     if depth == 0 {
         return 1;
@@ -255,6 +368,7 @@ fn perft(board: &Board, depth: u8) -> u64 {
     });
     total
 }
+
 fn perft_command(board: &Board, depth: u8) {
     let mut total = 0u64;
     board.generate_moves(|moves| {
@@ -269,9 +383,8 @@ fn perft_command(board: &Board, depth: u8) {
     });
     say(format!("Nodes searched: {total}"));
 }
+
 fn main() {
-    // Windows main-thread stack can be small. Search uses fixed per-node move
-    // buffers, so explicitly reserve enough stack for MAX_PLY + verification.
     std::thread::Builder::new()
         .name("guitarfish-controller".into())
         .stack_size(32 * 1024 * 1024)
@@ -280,21 +393,32 @@ fn main() {
         .join()
         .expect("controller failed");
 }
+
 fn run() {
     search::initialize();
     let (mut variant, eval_arg) = parse_args();
-    let initial = eval_arg
-        .as_deref()
-        .map(resolve_path)
-        .unwrap_or_else(|| default_model(&variant));
-    let mut eval_file = initial.to_string_lossy().to_string();
+    let initial = match eval_arg.as_deref() {
+        Some(arg) => resolve_model_path(arg, &variant),
+        None => default_model(&variant),
+    };
+
+    let mut eval_file = if initial == Path::new("embedded") {
+        "embedded".to_string()
+    } else {
+        initial.to_string_lossy().to_string()
+    };
+
     let mut model = match Model::load(&initial) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("ERROR loading NNUE: {e}\nModel expected at {}. Run tools/convert_networks.py if needed.",initial.display());
+            eprintln!(
+                "ERROR loading NNUE: {e}\nCould not load model at {} or embedded fallback.\nRun tools/pack_gfnet.py if needed.",
+                initial.display()
+            );
             std::process::exit(1);
         }
     };
+
     let mut board = Board::default();
     let mut hashes = vec![search::repetition_key(&board)];
     let mut hash_mb = 256usize;
@@ -304,15 +428,13 @@ fn run() {
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<String>();
     let input_stop = stop.clone();
+
     thread::spawn(move || {
         let stdin = io::stdin();
         for item in stdin.lock().lines() {
             match item {
                 Ok(line) => {
                     let trimmed = line.trim();
-                    // Reader, not the search loop, owns the stop flag. This is
-                    // robust even when GUI queues 'go infinite', 'stop' or
-                    // 'quit' before the controller has consumed 'go'.
                     if trimmed == "go" || trimmed.starts_with("go ") {
                         input_stop.store(false, Ordering::Relaxed);
                     } else if trimmed == "stop" || trimmed == "quit" {
@@ -326,6 +448,7 @@ fn run() {
             }
         }
     });
+
     for command in rx {
         let cmd = command.trim();
         if cmd.is_empty() {
@@ -394,15 +517,23 @@ fn run() {
                     "evalmodel" | "evalfile" => {
                         let path = if name == "evalmodel" {
                             default_model(&value)
-                        } else if value.eq_ignore_ascii_case("default") {
-                            default_model(&variant)
+                        } else if value.trim().is_empty()
+                            || value.eq_ignore_ascii_case("default")
+                            || value.eq_ignore_ascii_case("embedded")
+                            || value == "<empty>"
+                        {
+                            PathBuf::from("embedded")
                         } else {
-                            resolve_path(&value)
+                            resolve_model_path(&value, &variant)
                         };
                         match Model::load(&path) {
                             Ok(next) => {
                                 model = next;
-                                eval_file = path.to_string_lossy().to_string();
+                                eval_file = if path == Path::new("embedded") {
+                                    "embedded".to_string()
+                                } else {
+                                    path.to_string_lossy().to_string()
+                                };
                                 tt.clear();
                                 if name == "evalmodel" {
                                     variant = value.clone();
@@ -440,7 +571,7 @@ fn run() {
             limits.selective = selective;
             let _ = search::think(&model, &mut tt, &board, &hashes, limits, &stop);
         } else if cmd == "stop" || cmd == "ponderhit" {
-            // The stdin reader sets the stop flag while search is running.
+            // Handled via atomic flag
         } else if cmd == "d" {
             say(format!("info string FEN {}", board));
         } else if cmd == "eval" {

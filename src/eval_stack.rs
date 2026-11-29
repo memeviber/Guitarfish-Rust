@@ -2,6 +2,10 @@
 //! incremental row updates. The feature extractor itself is called once per node.
 use crate::features;
 use crate::model::{Kind, Model};
+use crate::simd::{
+    add4_i16_to_i32, add_f32, add_i16_to_i32, init_i16_to_i32, sub2_add_i16_to_i32,
+    sub_add_i16_to_i32, sub_f32, sub_i16_to_i32,
+};
 use cozy_chess::{Board, Color, Piece};
 
 pub const MAX_PLY: usize = 128;
@@ -63,13 +67,9 @@ impl EvalStack {
             let frame = &mut self.frames[0];
             model.initialize(&mut frame.float, &mut frame.integer);
             for view in 0..2 {
+                let acc = &mut frame.float[view * width..(view + 1) * width];
                 for &feat in &frame.feats[view] {
-                    let i = feat as usize;
-                    let row = model.row_f32(i);
-                    let acc = &mut frame.float[view * width..(view + 1) * width];
-                    for j in 0..width {
-                        acc[j] += row[j];
-                    }
+                    add_f32(acc, model.row_f32(feat as usize));
                 }
             }
             return;
@@ -81,24 +81,15 @@ impl EvalStack {
         for view in 0..2 {
             let old = &parent.feats[view];
             let new = &current.feats[view];
+            let a = &mut current.float[view * width..(view + 1) * width];
             let mut oi = 0usize;
             let mut ni = 0usize;
             while oi < old.len() || ni < new.len() {
                 if ni == new.len() || (oi < old.len() && old[oi] < new[ni]) {
-                    let i = old[oi] as usize;
-                    let row = model.row_f32(i);
-                    let a = &mut current.float[view * width..(view + 1) * width];
-                    for j in 0..width {
-                        a[j] -= row[j];
-                    }
+                    sub_f32(a, model.row_f32(old[oi] as usize));
                     oi += 1;
                 } else if oi == old.len() || new[ni] < old[oi] {
-                    let i = new[ni] as usize;
-                    let row = model.row_f32(i);
-                    let a = &mut current.float[view * width..(view + 1) * width];
-                    for j in 0..width {
-                        a[j] += row[j];
-                    }
+                    add_f32(a, model.row_f32(new[ni] as usize));
                     ni += 1;
                 } else {
                     oi += 1;
@@ -113,25 +104,27 @@ impl EvalStack {
         let (previous, rest) = self.frames.split_at_mut(ply);
         let current = &mut rest[0];
         let parent = previous.last().filter(|f| f.board.is_some());
-        if let Some(p) = parent {
-            current.integer.copy_from_slice(&p.integer);
-        }
         let types = if kind == Kind::Sf12 { 5 } else { 6 };
         for view in 0..2 {
             let context = features::simple_context(board, kind, view);
             let parent_board = parent
                 .and_then(|p| p.board.as_ref())
                 .filter(|b| features::simple_context(b, kind, view) == context);
-            if parent_board.is_none() {
+            let acc = &mut current.integer[view * width..(view + 1) * width];
+            if let Some(p) = parent.filter(|_| parent_board.is_some()) {
+                acc.copy_from_slice(&p.integer[view * width..(view + 1) * width]);
+            } else {
                 match model {
                     Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
-                        for j in 0..width {
-                            current.integer[view * width + j] = ft_bias[j] as i32;
-                        }
+                        init_i16_to_i32(acc, ft_bias);
                     }
                     _ => unreachable!(),
                 }
             }
+            let mut adds = [0usize; 64];
+            let mut subs = [0usize; 64];
+            let mut n_add = 0usize;
+            let mut n_sub = 0usize;
             for (c, color) in [Color::White, Color::Black].into_iter().enumerate() {
                 for (ty, piece) in [
                     Piece::Pawn,
@@ -151,24 +144,49 @@ impl EvalStack {
                         .unwrap_or(0);
                     // Changes include both parts of castling, EP victim and promotion.
                     // Null move: no changed pieces, just copy the accumulators.
-                    for (mut changed, add) in [(old & !new, false), (new & !old, true)] {
-                        while changed != 0 {
-                            let sq = changed.trailing_zeros() as usize;
-                            changed &= changed - 1;
-                            let i = features::simple_index(kind, view, context, c, ty, sq);
-                            let row = model.row_i16(i);
-                            let a = &mut current.integer[view * width..(view + 1) * width];
-                            if add {
-                                for (x, &w) in a.iter_mut().zip(row) {
-                                    *x += w as i32;
-                                }
-                            } else {
-                                for (x, &w) in a.iter_mut().zip(row) {
-                                    *x -= w as i32;
-                                }
-                            }
-                        }
+                    let mut rem = old & !new;
+                    while rem != 0 {
+                        let sq = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        subs[n_sub] = features::simple_index(kind, view, context, c, ty, sq);
+                        n_sub += 1;
                     }
+                    let mut ins = new & !old;
+                    while ins != 0 {
+                        let sq = ins.trailing_zeros() as usize;
+                        ins &= ins - 1;
+                        adds[n_add] = features::simple_index(kind, view, context, c, ty, sq);
+                        n_add += 1;
+                    }
+                }
+            }
+            if n_sub == 1 && n_add == 1 {
+                sub_add_i16_to_i32(acc, model.row_i16(subs[0]), model.row_i16(adds[0]));
+            } else if n_sub == 2 && n_add == 1 {
+                sub2_add_i16_to_i32(
+                    acc,
+                    model.row_i16(subs[0]),
+                    model.row_i16(subs[1]),
+                    model.row_i16(adds[0]),
+                );
+            } else {
+                let mut idx = 0;
+                while idx + 4 <= n_add {
+                    add4_i16_to_i32(
+                        acc,
+                        model.row_i16(adds[idx]),
+                        model.row_i16(adds[idx + 1]),
+                        model.row_i16(adds[idx + 2]),
+                        model.row_i16(adds[idx + 3]),
+                    );
+                    idx += 4;
+                }
+                while idx < n_add {
+                    add_i16_to_i32(acc, model.row_i16(adds[idx]));
+                    idx += 1;
+                }
+                for &s in &subs[..n_sub] {
+                    sub_i16_to_i32(acc, model.row_i16(s));
                 }
             }
         }
@@ -246,16 +264,16 @@ mod tests {
             ft[i * 512 + 1] = (i % 13) as i16 - 6;
         }
         let mut h1 = vec![0i8; 32 * 1024];
-        h1[0] = 64;   // 1.0 * 64
+        h1[0] = 64; // 1.0 * 64
         h1[512] = 32; // 0.5 * 64
         let mut out = vec![0i8; 8 * 48];
         for h in 0..8 {
             out[h * 48] = 64; // 1.0 * 64
         }
         Model::V9 {
-            ft_bias: vec![77; 512],   // ~0.3 * 255
+            ft_bias: vec![77; 512], // ~0.3 * 255
             ft,
-            h1_bias: vec![813; 32],   // ~0.1 * 127 * 64
+            h1_bias: vec![813; 32], // ~0.1 * 127 * 64
             h1,
             h2_bias: vec![0; 16],
             h2: vec![0; 16 * 32],

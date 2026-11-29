@@ -1,6 +1,8 @@
 //! Three explicitly versioned, pre-converted NNUE backends.
 //! Binary weights are data, not executable serialized objects.
-use crate::simd::{dot_f32, dot_u8_i8};
+use crate::simd::{
+    clamp_u8_127, dot4_f32, dot4_u8_i8, dot_u8_i8, init_i16_to_i32, pool_clamp_mul, v9_activate,
+};
 use std::fs;
 use std::path::Path;
 
@@ -255,9 +257,7 @@ impl Model {
             Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
                 let w = ft_bias.len();
                 for p in 0..2 {
-                    for j in 0..w {
-                        acci[p * w + j] = ft_bias[j] as i32;
-                    }
+                    init_i16_to_i32(&mut acci[p * w..(p + 1) * w], ft_bias);
                 }
             }
             Model::V64 { ft_bias, .. } => {
@@ -283,19 +283,35 @@ impl Model {
             } => {
                 let mut input = [0u8; 512];
                 for p in 0..2 {
-                    for i in 0..256 {
-                        input[p * 256 + i] = ints[(stm ^ p) * 256 + i].clamp(0, 127) as u8;
-                    }
+                    let s = (stm ^ p) * 256;
+                    clamp_u8_127(&ints[s..s + 256], &mut input[p * 256..(p + 1) * 256]);
                 }
                 let mut layer = [0u8; 32];
-                for o in 0..32 {
-                    let sum = h1_bias[o] + dot_u8_i8(&input, &h1[o * 512..(o + 1) * 512]);
-                    layer[o] = (sum >> 6).clamp(0, 127) as u8;
+                for o in (0..32).step_by(4) {
+                    let sums = dot4_u8_i8(
+                        &input,
+                        &h1[o * 512..(o + 1) * 512],
+                        &h1[(o + 1) * 512..(o + 2) * 512],
+                        &h1[(o + 2) * 512..(o + 3) * 512],
+                        &h1[(o + 3) * 512..(o + 4) * 512],
+                    );
+                    for k in 0..4 {
+                        layer[o + k] = ((h1_bias[o + k] + sums[k]) >> 6).clamp(0, 127) as u8;
+                    }
                 }
                 let mut value = *out_bias;
-                for o in 0..32 {
-                    let sum = h2_bias[o] + dot_u8_i8(&layer, &h2[o * 32..(o + 1) * 32]);
-                    value += (out[o] as i32) * (sum >> 6).clamp(0, 127);
+                for o in (0..32).step_by(4) {
+                    let sums = dot4_u8_i8(
+                        &layer,
+                        &h2[o * 32..(o + 1) * 32],
+                        &h2[(o + 1) * 32..(o + 2) * 32],
+                        &h2[(o + 2) * 32..(o + 3) * 32],
+                        &h2[(o + 3) * 32..(o + 4) * 32],
+                    );
+                    for k in 0..4 {
+                        value +=
+                            (out[o + k] as i32) * ((h2_bias[o + k] + sums[k]) >> 6).clamp(0, 127);
+                    }
                 }
                 // SF12 integer-domain output, then PawnValueEg=208 centipawn scaling.
                 let native = value / 16;
@@ -313,24 +329,41 @@ impl Model {
             } => {
                 let mut pooled = [0f32; 1024];
                 for p in 0..2 {
-                    for j in 0..512 {
-                        let a = floats[(stm ^ p) * 1024 + j].clamp(0.0, 1.0);
-                        let b = floats[(stm ^ p) * 1024 + j + 512].clamp(0.0, 1.0);
-                        pooled[p * 512 + j] = a * b;
-                    }
+                    let s = (stm ^ p) * 1024;
+                    pool_clamp_mul(
+                        &floats[s..s + 512],
+                        &floats[s + 512..s + 1024],
+                        &mut pooled[p * 512..(p + 1) * 512],
+                    );
                 }
                 let mut z = [0f32; 128];
-                for o in 0..64 {
-                    let v = h1_bias[o] + dot_f32(&h1[o * 1024..(o + 1) * 1024], &pooled);
-                    let c = v.clamp(0.0, 1.0);
-                    z[o] = c;
-                    z[o + 64] = c * c;
+                for o in (0..64).step_by(4) {
+                    let sums = dot4_f32(
+                        &pooled,
+                        &h1[o * 1024..(o + 1) * 1024],
+                        &h1[(o + 1) * 1024..(o + 2) * 1024],
+                        &h1[(o + 2) * 1024..(o + 3) * 1024],
+                        &h1[(o + 3) * 1024..(o + 4) * 1024],
+                    );
+                    for k in 0..4 {
+                        let c = (h1_bias[o + k] + sums[k]).clamp(0.0, 1.0);
+                        z[o + k] = c;
+                        z[o + k + 64] = c * c;
+                    }
                 }
                 let mut value = *out_bias;
-                for o in 0..32 {
-                    let v = h2_bias[o] + dot_f32(&h2[o * 128..(o + 1) * 128], &z);
-                    let c = v.clamp(0.0, 1.0);
-                    value += out[o] * c * c;
+                for o in (0..32).step_by(4) {
+                    let sums = dot4_f32(
+                        &z,
+                        &h2[o * 128..(o + 1) * 128],
+                        &h2[(o + 1) * 128..(o + 2) * 128],
+                        &h2[(o + 2) * 128..(o + 3) * 128],
+                        &h2[(o + 3) * 128..(o + 4) * 128],
+                    );
+                    for k in 0..4 {
+                        let c = (h2_bias[o + k] + sums[k]).clamp(0.0, 1.0);
+                        value += out[o + k] * c * c;
+                    }
                 }
                 ((value * scale) as i32).clamp(-28000, 28000)
             }
@@ -348,36 +381,46 @@ impl Model {
                 // keeping all u8 activations <= 127 for AVX2 vpmaddubsw safety.
                 let mut act = [0u8; 1024];
                 for p in 0..2 {
-                    for j in 0..512 {
-                        let x = ints[(stm ^ p) * 512 + j].clamp(0, 255) as u32;
-                        act[p * 512 + j] = ((x * x) >> 9) as u8;
-                    }
+                    let s = (stm ^ p) * 512;
+                    v9_activate(&ints[s..s + 512], &mut act[p * 512..(p + 1) * 512]);
                 }
 
                 let mut hidden = [0u8; 48];
                 let (h1_slice, h2_slice) = hidden.split_at_mut(32);
 
                 // Layer 1: QH1 = 64 -> >> 6 yields scale 127.
-                for o in 0..32 {
-                    let sum = h1_bias[o] + dot_u8_i8(&act, &h1[o * 1024..(o + 1) * 1024]);
-                    let c = (sum >> 6).clamp(0, 127) as u32;
-                    h1_slice[o] = ((c * c) / 127) as u8;
+                for o in (0..32).step_by(4) {
+                    let sums = dot4_u8_i8(
+                        &act,
+                        &h1[o * 1024..(o + 1) * 1024],
+                        &h1[(o + 1) * 1024..(o + 2) * 1024],
+                        &h1[(o + 2) * 1024..(o + 3) * 1024],
+                        &h1[(o + 3) * 1024..(o + 4) * 1024],
+                    );
+                    for k in 0..4 {
+                        let c = ((h1_bias[o + k] + sums[k]) >> 6).clamp(0, 127) as u32;
+                        h1_slice[o + k] = ((c * c) / 127) as u8;
+                    }
                 }
 
                 // Layer 2: QH2 = 32 -> >> 5 yields scale 127.
-                for o in 0..16 {
-                    let sum = h2_bias[o] + dot_u8_i8(h1_slice, &h2[o * 32..(o + 1) * 32]);
-                    let c = (sum >> 5).clamp(0, 127) as u32;
-                    h2_slice[o] = ((c * c) / 127) as u8;
+                for o in (0..16).step_by(4) {
+                    let sums = dot4_u8_i8(
+                        h1_slice,
+                        &h2[o * 32..(o + 1) * 32],
+                        &h2[(o + 1) * 32..(o + 2) * 32],
+                        &h2[(o + 2) * 32..(o + 3) * 32],
+                        &h2[(o + 3) * 32..(o + 4) * 32],
+                    );
+                    for k in 0..4 {
+                        let c = ((h2_bias[o + k] + sums[k]) >> 5).clamp(0, 127) as u32;
+                        h2_slice[o + k] = ((c * c) / 127) as u8;
+                    }
                 }
 
-                // Output layer: 8 buckets, 48-element scalar dot product (avoids 32-byte alignment assumptions).
                 let bucket = ((piece_count.saturating_sub(1)) / 4).min(7);
-                let mut value = out_bias[bucket];
                 let out_row = &out[bucket * 48..(bucket + 1) * 48];
-                for i in 0..48 {
-                    value += (out_row[i] as i32) * (hidden[i] as i32);
-                }
+                let value = out_bias[bucket] + dot_u8_i8(&hidden, out_row);
 
                 // Pure integer rescaling: header scale = wdl_scale / q_out; hidden scale = 127.
                 let s_fixed = (scale * 1024.0).round() as i64;

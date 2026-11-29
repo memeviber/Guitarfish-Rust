@@ -1,5 +1,4 @@
-//! Guitarfish native search: port of the Python time-control trial's search
-//! techniques. Legal move generation is supplied by cozy-chess (MIT).
+//! Legal move generation is supplied by cozy-chess (MIT).
 //! GPL-3.0-or-later. Parameters are an untested parity baseline, not Elo-tuned.
 use crate::eval_stack::{EvalStack, MAX_PLY};
 use crate::model::Model;
@@ -25,8 +24,9 @@ const EMPTY: Move = Move {
 };
 #[derive(Clone, Copy, Default)]
 struct Entry {
-    key: u64,
-    best: Option<Move>,
+    key_hi: u32,
+    key_mid: u16,
+    best: u16,
     score: i16,
     eval: i16,
     depth: u8,
@@ -35,6 +35,47 @@ struct Entry {
     age: u8,
 }
 impl Entry {
+    #[inline]
+    fn matches(self, key: u64) -> bool {
+        self.flag != 0 && self.key_hi == (key >> 32) as u32 && self.key_mid == (key >> 16) as u16
+    }
+    #[inline]
+    fn encode_move(mv: Option<Move>) -> u16 {
+        match mv {
+            None => 0,
+            Some(m) => {
+                let promo = match m.promotion {
+                    None => 0,
+                    Some(Piece::Knight) => 1,
+                    Some(Piece::Bishop) => 2,
+                    Some(Piece::Rook) => 3,
+                    Some(Piece::Queen) => 4,
+                    Some(_) => 0,
+                };
+                (m.from as u16) | ((m.to as u16) << 6) | (promo << 12) | 0x8000
+            }
+        }
+    }
+    #[inline]
+    fn best_move(self) -> Option<Move> {
+        if self.best == 0 {
+            return None;
+        }
+        let from = Square::try_index((self.best & 63) as usize)?;
+        let to = Square::try_index(((self.best >> 6) & 63) as usize)?;
+        let promotion = match (self.best >> 12) & 7 {
+            1 => Some(Piece::Knight),
+            2 => Some(Piece::Bishop),
+            3 => Some(Piece::Rook),
+            4 => Some(Piece::Queen),
+            _ => None,
+        };
+        Some(Move {
+            from,
+            to,
+            promotion,
+        })
+    }
     #[inline]
     fn value(self, ply: usize) -> i32 {
         let s = self.score as i32;
@@ -107,7 +148,7 @@ impl Table {
         self.entries[base..base + 4]
             .iter()
             .copied()
-            .find(|e| e.flag != 0 && e.key == key)
+            .find(|e| e.matches(key))
     }
     fn store(
         &mut self,
@@ -129,10 +170,25 @@ impl Table {
                 victim = i;
                 break;
             }
-            if e.key == key {
-                if e.depth as i32 > depth + 3 && flag != EXACT && e.clock_ok(clock) {
-                    if mv.is_some() {
-                        self.entries[i].best = mv;
+            if e.matches(key) {
+                let keep = e.clock_ok(clock)
+                    && ((depth == 0 && e.depth > 0)
+                        || (e.age == self.age
+                            && (e.depth as i32
+                                > depth
+                                    + if flag == EXACT && e.flag != EXACT {
+                                        2
+                                    } else {
+                                        0
+                                    }
+                                || (e.depth as i32 == depth && e.flag == EXACT && flag != EXACT)))
+                        || (e.age != self.age
+                            && self.age.wrapping_sub(e.age) <= 2
+                            && e.depth as i32 > depth + 3
+                            && flag != EXACT));
+                if keep {
+                    if mv.is_some() && e.best == 0 {
+                        self.entries[i].best = Entry::encode_move(mv);
                     }
                     return;
                 }
@@ -147,6 +203,10 @@ impl Table {
             }
         }
         let old = self.entries[victim];
+        if depth == 0 && old.flag != 0 && !old.matches(key) && old.age == self.age && old.depth > 0
+        {
+            return;
+        }
         let adjusted = if score >= MATE_THRESHOLD {
             score + ply as i32
         } else if score <= -MATE_THRESHOLD {
@@ -154,13 +214,18 @@ impl Table {
         } else {
             score
         };
+        let packed_mv = Entry::encode_move(mv);
+        let best = if packed_mv != 0 {
+            packed_mv
+        } else if old.matches(key) {
+            old.best
+        } else {
+            0
+        };
         self.entries[victim] = Entry {
-            key,
-            best: mv.or(if old.flag != 0 && old.key == key {
-                old.best
-            } else {
-                None
-            }),
+            key_hi: (key >> 32) as u32,
+            key_mid: (key >> 16) as u16,
+            best,
             score: adjusted.clamp(-INF, INF) as i16,
             eval: eval.clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1) as i16,
             depth: depth.clamp(0, 255) as u8,
@@ -352,6 +417,7 @@ struct Node {
     previous: Option<usize>,
     extensions: u8,
     eval: Option<i32>,
+    cut_node: bool,
 }
 struct Worker<'a> {
     model: &'a Model,
@@ -421,20 +487,37 @@ impl<'a> Worker<'a> {
     }
     fn history_score(&self, b: &Board, m: Move, ply: usize) -> i32 {
         let h = &self.tt.history;
+        let key = piece_to(b, m);
+        let p2 = if ply >= 2 {
+            self.frames[ply - 1].previous
+        } else {
+            None
+        };
         h.quiet[quiet_index(b, m)] as i32
             + self.frames[ply]
                 .previous
-                .map(|prev| h.cont[prev * 768 + piece_to(b, m)] as i32)
+                .map(|prev| h.cont[prev * 768 + key] as i32)
+                .unwrap_or(0)
+            + p2.map(|prev2| h.cont[prev2 * 768 + key] as i32)
                 .unwrap_or(0)
     }
     fn update_quiet(&mut self, b: &Board, m: Move, ply: usize, bonus: i32) {
         let i = quiet_index(b, m);
         let p = self.frames[ply].previous;
+        let p2 = if ply >= 2 {
+            self.frames[ply - 1].previous
+        } else {
+            None
+        };
         let key = piece_to(b, m);
         let h = &mut self.tt.history;
         h.quiet[i] = gravity(h.quiet[i], bonus);
         if let Some(prev) = p {
             let i = prev * 768 + key;
+            h.cont[i] = gravity(h.cont[i], bonus);
+        }
+        if let Some(prev2) = p2 {
+            let i = prev2 * 768 + key;
             h.cont[i] = gravity(h.cont[i], bonus);
         }
     }
@@ -487,11 +570,12 @@ impl<'a> Worker<'a> {
         }
     }
     #[inline]
-    fn prepare_child(&mut self, b: &Board, m: Move, ply: usize, extensions: u8) {
+    fn prepare_child(&mut self, b: &Board, m: Move, ply: usize, extensions: u8, cut_node: bool) {
         self.frames[ply + 1] = Node {
             previous: Some(piece_to(b, m)),
             extensions,
             eval: None,
+            cut_node,
         };
     }
     fn set_pv(&mut self, ply: usize, m: Move) {
@@ -518,7 +602,7 @@ impl<'a> Worker<'a> {
             return Ok(self.stack.eval(b, ply, self.model));
         }
         let probe = self.tt.probe(key);
-        let ttmove = probe.and_then(|e| e.best);
+        let ttmove = probe.and_then(|e| e.best_move());
         if !pv && ply > 0 {
             if let Some(e) = probe {
                 let s = e.value(ply);
@@ -546,6 +630,7 @@ impl<'a> Worker<'a> {
         }
         let defer = self.score_moves(b, &mut moves, ttmove, ply);
         let ext = self.frames[ply].extensions;
+        let mut searched_any = false;
         for i in 0..moves.len {
             if i == 1 && defer {
                 self.finish_see(b, &mut moves);
@@ -565,7 +650,8 @@ impl<'a> Worker<'a> {
                     continue;
                 }
             }
-            self.prepare_child(b, m, ply, ext);
+            searched_any = true;
+            self.prepare_child(b, m, ply, ext, false);
             self.reps.push(repetition_key(&child));
             let result = self.qsearch(&child, ply + 1, -beta, -alpha);
             self.reps.pop();
@@ -582,15 +668,17 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        let flag = if best >= beta {
-            LOWER
-        } else if best > orig {
-            EXACT
-        } else {
-            UPPER
-        };
-        self.tt
-            .store(key, bm, best, 0, flag, static_eval, clock, ply);
+        if check || searched_any {
+            let flag = if best >= beta {
+                LOWER
+            } else if best > orig {
+                EXACT
+            } else {
+                UPPER
+            };
+            self.tt
+                .store(key, bm, best, 0, flag, static_eval, clock, ply);
+        }
         Ok(best)
     }
     #[allow(clippy::too_many_arguments)]
@@ -630,7 +718,7 @@ impl<'a> Worker<'a> {
         let key = b.hash();
         let clock = b.halfmove_clock();
         let probe = self.tt.probe(key);
-        let ttmove = probe.and_then(|e| e.best);
+        let ttmove = probe.and_then(|e| e.best_move());
         let tscore = probe.map(|e| e.value(ply)).unwrap_or(0);
         if !root && excluded.is_none() && !pv {
             if let Some(e) = probe {
@@ -656,14 +744,14 @@ impl<'a> Worker<'a> {
             && !pv
             && beta.abs() < MATE_THRESHOLD
         {
-            if depth <= 6 && static_eval - (80 * depth - 25 * (improving as i32)) >= beta {
+            if depth <= 7 && static_eval - (75 * depth - 25 * (improving as i32)) >= beta {
                 return Ok(if has_legal(b) {
                     (static_eval + beta).div_euclid(2)
                 } else {
                     0
                 });
             }
-            if depth <= 2 && static_eval + 200 + 100 * depth < alpha {
+            if depth <= 3 && static_eval + 180 + 120 * depth < alpha {
                 let razor = self.qsearch(b, ply, alpha, beta)?;
                 if razor <= alpha {
                     return Ok(razor);
@@ -671,33 +759,51 @@ impl<'a> Worker<'a> {
                 self.pvlen[ply] = ply;
             }
             if allow_null && depth >= 3 && static_eval >= beta && nonpawn(b) >= 500 && clock < 80 {
-                if !has_legal(b) {
-                    return Ok(0);
-                }
-                if let Some(nb) = b.null_move() {
-                    let r = 3 + depth / 3 + ((static_eval - beta) / 200).clamp(0, 3);
-                    self.frames[ply + 1] = Node {
-                        previous: None,
-                        extensions: ext,
-                        eval: None,
-                    };
-                    self.reps.push(u64::MAX);
-                    self.reps.push(repetition_key(&nb));
-                    let result = self.search(&nb, depth - r, ply + 1, -beta, 1 - beta, false, None);
-                    self.reps.pop();
-                    self.reps.pop();
-                    let s = -result?;
-                    if s >= beta {
-                        if depth < 10 {
-                            return Ok(s.min(MATE_THRESHOLD - 1));
-                        }
-                        let saved = self.frames[ply];
-                        let v =
-                            self.search(b, (depth - r).max(1), ply, beta - 1, beta, false, None)?;
-                        self.frames[ply] = saved;
-                        self.pvlen[ply] = ply;
-                        if v >= beta {
-                            return Ok(s.min(MATE_THRESHOLD - 1));
+                let r = 3 + depth / 3 + ((static_eval - beta) / 200).clamp(0, 3);
+                let nmp_skip = probe.is_some_and(|e| {
+                    e.clock_ok(clock)
+                        && e.depth as i32 >= depth - r
+                        && e.flag == UPPER
+                        && tscore < beta
+                });
+                if !nmp_skip {
+                    if !has_legal(b) {
+                        return Ok(0);
+                    }
+                    if let Some(nb) = b.null_move() {
+                        self.frames[ply + 1] = Node {
+                            previous: None,
+                            extensions: ext,
+                            eval: None,
+                            cut_node: !self.frames[ply].cut_node,
+                        };
+                        self.reps.push(u64::MAX);
+                        self.reps.push(repetition_key(&nb));
+                        let result =
+                            self.search(&nb, depth - r, ply + 1, -beta, 1 - beta, false, None);
+                        self.reps.pop();
+                        self.reps.pop();
+                        let s = -result?;
+                        if s >= beta {
+                            if depth < 10 {
+                                return Ok(s.min(MATE_THRESHOLD - 1));
+                            }
+                            let saved = self.frames[ply];
+                            self.frames[ply].cut_node = false;
+                            let v = self.search(
+                                b,
+                                (depth - r).max(1),
+                                ply,
+                                beta - 1,
+                                beta,
+                                false,
+                                None,
+                            )?;
+                            self.frames[ply] = saved;
+                            self.pvlen[ply] = ply;
+                            if v >= beta {
+                                return Ok(s.min(MATE_THRESHOLD - 1));
+                            }
                         }
                     }
                 }
@@ -728,7 +834,7 @@ impl<'a> Worker<'a> {
                     }
                     let mut child = b.clone();
                     child.play_unchecked(m);
-                    self.prepare_child(b, m, ply, ext);
+                    self.prepare_child(b, m, ply, ext, true);
                     self.reps.push(repetition_key(&child));
                     let r = self.qsearch(&child, ply + 1, -pb, 1 - pb).and_then(|s| {
                         if -s >= pb {
@@ -747,7 +853,7 @@ impl<'a> Worker<'a> {
                 }
             }
         }
-        if self.selective && depth >= 5 && ttmove.is_none() && !root && !check && excluded.is_none()
+        if self.selective && depth >= 4 && ttmove.is_none() && !root && !check && excluded.is_none()
         {
             depth -= 1;
         }
@@ -768,11 +874,14 @@ impl<'a> Worker<'a> {
                 {
                     let sb = tscore - 2 * depth;
                     let saved = self.frames[ply];
+                    self.frames[ply].cut_node = false;
                     let v = self.search(b, (depth - 1) / 2, ply, sb - 1, sb, false, Some(tm))?;
                     self.frames[ply] = saved;
                     self.pvlen[ply] = ply;
                     if v < sb {
                         singular = Some(tm);
+                    } else if !pv && sb >= beta {
+                        return Ok(sb);
                     }
                 }
             }
@@ -823,13 +932,13 @@ impl<'a> Worker<'a> {
                 && best > -MATE_THRESHOLD
             {
                 if quiet && !pv {
-                    if depth <= 5 && quiet_count > 3 + depth * depth * (1 + (improving as i32)) {
+                    if depth <= 5 && quiet_count > (3 + depth * depth) / (2 - (improving as i32)) {
                         continue;
                     }
-                    if depth <= 6 && static_eval + 110 * depth + 90 <= alpha {
+                    if depth <= 6 && static_eval + 100 * depth + 80 <= alpha {
                         continue;
                     }
-                    if depth <= 3 && hist < -1800 * depth {
+                    if depth <= 4 && hist < -2000 * depth {
                         continue;
                     }
                 }
@@ -840,30 +949,44 @@ impl<'a> Worker<'a> {
                     } else {
                         v.exchange
                     };
-                    if ex < (if quiet { -70 * depth } else { -150 * depth }) {
+                    if ex
+                        < (if quiet {
+                            -20 * depth * depth
+                        } else {
+                            -90 * depth
+                        })
+                    {
                         continue;
                     }
                 }
             }
             let extension = (singular == Some(m)) as i32;
             let d = depth - 1 + extension;
-            self.prepare_child(b, m, ply, ext + extension as u8);
+            let child_cut = if searched == 0 {
+                if pv {
+                    false
+                } else {
+                    !self.frames[ply].cut_node
+                }
+            } else {
+                true
+            };
+            self.prepare_child(b, m, ply, ext + extension as u8, child_cut);
             let mut reduction = 0;
             if self.selective
                 && excluded.is_none()
                 && depth >= 3
-                && searched >= 3
-                && quiet
+                && searched >= 1 + (pv as usize)
+                && (quiet || (!pv && v.exchange != UNKNOWN_SEE && v.exchange < 0))
                 && !check
                 && !gives_check
                 && extension == 0
             {
                 reduction = self.reductions[depth.min((MAX_PLY - 1) as i32) as usize * MAX_MOVES
                     + (searched + 1).min(MAX_MOVES - 1)] as i32;
-                reduction -= (pv as i32)
-                    + (improving as i32)
-                    + (self.killers[ply].contains(&Some(m)) as i32)
-                    + hist.div_euclid(6000);
+                reduction +=
+                    (!pv as i32) + (!improving as i32) + (self.frames[ply].cut_node as i32);
+                reduction -= (self.killers[ply].contains(&Some(m)) as i32) + hist.div_euclid(8192);
                 reduction = reduction.clamp(0, (d - 1).max(0));
             }
             self.reps.push(repetition_key(&child));
@@ -881,9 +1004,11 @@ impl<'a> Worker<'a> {
                 )
                 .and_then(|mut s| {
                     if reduction > 0 && -s > alpha {
+                        self.frames[ply + 1].cut_node = !self.frames[ply].cut_node;
                         s = self.search(&child, d, ply + 1, -alpha - 1, -alpha, true, None)?;
                     }
                     if pv && -s > alpha && -s < beta {
+                        self.frames[ply + 1].cut_node = false;
                         s = self.search(&child, d, ply + 1, -beta, -alpha, true, None)?;
                     }
                     Ok(s)
@@ -962,7 +1087,7 @@ fn reductions() -> &'static [i8] {
         let mut r = vec![0; MAX_PLY * MAX_MOVES];
         for d in 1..MAX_PLY {
             for m in 1..MAX_MOVES {
-                r[d * MAX_MOVES + m] = (0.4 + (d as f64).ln() * (m as f64).ln() / 2.4) as i8;
+                r[d * MAX_MOVES + m] = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.0) as i8;
             }
         }
         r
@@ -1051,6 +1176,7 @@ pub fn think(
                 Err(()) => break 'depths,
             };
             if v <= alpha && alpha > -INF {
+                beta = (alpha + beta) / 2;
                 alpha = (alpha - delta).max(-INF);
             } else if v >= beta && beta < INF {
                 beta = (beta + delta).min(INF);
@@ -1137,6 +1263,19 @@ mod tests {
         assert!(!e.clock_ok(90));
         tt.clear();
         assert!(tt.probe(123).is_none());
+    }
+    #[test]
+    fn tt_entry_size_and_protection() {
+        assert_eq!(std::mem::size_of::<Entry>(), 16);
+        let b: Board = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
+        let promo = cozy_chess::util::parse_uci_move(&b, "a7a8q").unwrap();
+        let mut tt = Table::new(1);
+        tt.store(999, Some(promo), 120, 8, LOWER, 100, 0, 2);
+        tt.store(999, None, 40, 0, EXACT, 100, 0, 2);
+        let e = tt.probe(999).unwrap();
+        assert_eq!(e.depth, 8);
+        assert_eq!(e.flag, LOWER);
+        assert_eq!(e.best_move(), Some(promo));
     }
     #[test]
     fn history_gravity() {
