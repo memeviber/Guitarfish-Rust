@@ -60,20 +60,23 @@ def pack_v9_int(src_path: str, out_path: str, scale_override=None):
         h2_bias, h2 = t["fc2_bias"].astype(np.float32), t["fc2_weight"].astype(np.float32)
         out_bias, out = t["out_biases"].astype(np.float32), t["out_weights"].astype(np.float32)
         wdl_scale = float(scale_override or meta.get("wdl_scale") or (float(t["scale"]) if "scale" in t else 400.0))
+        l1 = int(meta.get("l1_size") or ft_bias.shape[0])
     else:
         t, meta = _load_pth_state(src_path)
+        ft_bias = t["ft_bias"].astype(np.float32)
+        l1 = int(meta.get("l1_size") or ft_bias.shape[0])
         ft = t["ft.weight"][:12288].astype(np.float32).copy()
         if "factorizer.weight" in t:
             fac = t["factorizer.weight"][:768].astype(np.float32)
-            ft = (ft.reshape(16, 768, 512) + fac[None, :, :]).reshape(12288, 512)
-        ft_bias = t["ft_bias"].astype(np.float32)
+            ft = (ft.reshape(16, 768, l1) + fac[None, :, :]).reshape(12288, l1)
         h1_bias, h1 = t["fc1.bias"].astype(np.float32), t["fc1.weight"].astype(np.float32)
         h2_bias, h2 = t["fc2.bias"].astype(np.float32), t["fc2.weight"].astype(np.float32)
         out_bias, out = t["out_biases"].astype(np.float32), t["out_weights"].astype(np.float32)
         wdl_scale = float(scale_override or meta.get("scale", 400.0))
 
-    assert ft_bias.shape == (512,) and ft.shape == (12288, 512)
-    assert h1_bias.shape == (32,) and h1.shape == (32, 1024)
+    assert l1 > 0 and l1 % 16 == 0, f"L1 size must be a positive multiple of 16 (got {l1})"
+    assert ft_bias.shape == (l1,) and ft.shape == (12288, l1)
+    assert h1_bias.shape == (32,) and h1.shape == (32, 2 * l1)
     assert h2_bias.shape == (16,) and h2.shape == (16, 32)
     assert out_bias.shape == (8,) and out.shape == (8, 48)
 
@@ -96,7 +99,7 @@ def pack_v9_int(src_path: str, out_path: str, scale_override=None):
 
     # Self-verify quantization accuracy against float32 reference
     rng = np.random.default_rng(0)
-    fake_acc = rng.uniform(-0.3, 0.9, size=1024).astype(np.float32)
+    fake_acc = rng.uniform(-0.3, 0.9, size=2 * l1).astype(np.float32)
     f_act = np.clip(fake_acc, 0.0, 1.0) ** 2
     f_h1 = np.clip(h1 @ f_act + h1_bias, 0.0, 1.0) ** 2
     f_h2 = np.clip(h2 @ f_h1 + h2_bias, 0.0, 1.0) ** 2
@@ -113,9 +116,9 @@ def pack_v9_int(src_path: str, out_path: str, scale_override=None):
     i_h2 = ((i_h2_c * i_h2_c) // 127).astype(np.int32)
     i_val = int(out_bias_q[4] + out_q[4].astype(np.int32) @ np.concatenate([i_h1, i_h2]))
     i_cp = int((i_val * round(header_scale * 1024.0)) // (127 * 1024))
-    print(f"Quantization check (sample): float32={f_cp:+.1f} cp vs int={i_cp:+d} cp (diff={abs(f_cp - i_cp):.2f} cp)")
+    print(f"Quantization check (sample, L1={l1}): float32={f_cp:+.1f} cp vs int={i_cp:+d} cp (diff={abs(f_cp - i_cp):.2f} cp)")
 
-    header = b"GFNETV01" + struct.pack("<IIIf", 3, 12288, 512, header_scale)
+    header = b"GFNETV01" + struct.pack("<IIIf", 3, 12288, l1, header_scale)
     payload = b"".join([
         _to_le_bytes(ft_bias_q, "<i2"),
         _to_le_bytes(ft_q, "<i2"),
@@ -127,10 +130,11 @@ def pack_v9_int(src_path: str, out_path: str, scale_override=None):
         _to_le_bytes(out_q, "<i1"),
     ])
     data = header + payload
-    assert len(data) == 12_617_848, f"Unexpected V9 Int size: {len(data)}"
+    expected_size = 1144 + 24642 * l1
+    assert len(data) == expected_size, f"Unexpected V9 Int size: {len(data)} vs {expected_size}"
     with open(out_path, "wb") as f:
         f.write(data)
-    print(f"Packed V9-INT -> {out_path} ({len(data):,} bytes, Q_OUT={Q_OUT:.2f}, header_scale={header_scale:.4f})")
+    print(f"Packed V9-INT (L1={l1}) -> {out_path} ({len(data):,} bytes, Q_OUT={Q_OUT:.2f}, header_scale={header_scale:.4f})")
 
 
 def pack_v64(src_path: str, out_path: str, scale_override=None):

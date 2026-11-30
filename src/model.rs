@@ -181,11 +181,11 @@ impl Model {
                     scale,
                 }
             }
-            (3, 12288, 512) => {
-                let ft_bias = r.i16vec(512)?;
-                let ft = r.i16vec(12288 * 512)?;
+            (3, 12288, width) if (64..=1024).contains(&width) && width % 32 == 0 => {
+                let ft_bias = r.i16vec(width)?;
+                let ft = r.i16vec(12288 * width)?;
                 let h1_bias = r.i32vec(32)?;
-                let h1 = r.i8vec(32 * 1024)?;
+                let h1 = r.i8vec(32 * (2 * width))?;
                 let h2_bias = r.i32vec(16)?;
                 let h2 = r.i8vec(16 * 32)?;
                 let out_bias = r.i32vec(8)?;
@@ -225,10 +225,10 @@ impl Model {
         }
     }
     pub fn width(&self) -> usize {
-        match self.kind() {
-            Kind::Sf12 => 256,
-            Kind::V64 => 1024,
-            Kind::V9 => 512,
+        match self {
+            Model::Sf12 { .. } => 256,
+            Model::V64 { .. } => 1024,
+            Model::V9 { ft_bias, .. } => ft_bias.len(),
         }
     }
     pub fn name(&self) -> &'static str {
@@ -242,7 +242,10 @@ impl Model {
     pub fn row_i16(&self, idx: usize) -> &[i16] {
         match self {
             Model::Sf12 { ft, .. } => &ft[idx * 256..(idx + 1) * 256],
-            Model::V9 { ft, .. } => &ft[idx * 512..(idx + 1) * 512],
+            Model::V9 { ft, ft_bias, .. } => {
+                let w = ft_bias.len();
+                &ft[idx * w..(idx + 1) * w]
+            }
             _ => unreachable!(),
         }
     }
@@ -368,6 +371,7 @@ impl Model {
                 ((value * scale) as i32).clamp(-28000, 28000)
             }
             Model::V9 {
+                ft_bias,
                 h1_bias,
                 h1,
                 h2_bias,
@@ -379,10 +383,13 @@ impl Model {
             } => {
                 // QA = 255 -> clamp(0, 255)^2 >> 9 maps to [0, 127] (255^2 / 512 = 127.002),
                 // keeping all u8 activations <= 127 for AVX2 vpmaddubsw safety.
-                let mut act = [0u8; 1024];
+                let w = ft_bias.len();
+                let w2 = w * 2;
+                let mut act_buf = [0u8; 2048];
+                let act = &mut act_buf[..w2];
                 for p in 0..2 {
-                    let s = (stm ^ p) * 512;
-                    v9_activate(&ints[s..s + 512], &mut act[p * 512..(p + 1) * 512]);
+                    let s = (stm ^ p) * w;
+                    v9_activate(&ints[s..s + w], &mut act[p * w..(p + 1) * w]);
                 }
 
                 let mut hidden = [0u8; 48];
@@ -391,11 +398,11 @@ impl Model {
                 // Layer 1: QH1 = 64 -> >> 6 yields scale 127.
                 for o in (0..32).step_by(4) {
                     let sums = dot4_u8_i8(
-                        &act,
-                        &h1[o * 1024..(o + 1) * 1024],
-                        &h1[(o + 1) * 1024..(o + 2) * 1024],
-                        &h1[(o + 2) * 1024..(o + 3) * 1024],
-                        &h1[(o + 3) * 1024..(o + 4) * 1024],
+                        act,
+                        &h1[o * w2..(o + 1) * w2],
+                        &h1[(o + 1) * w2..(o + 2) * w2],
+                        &h1[(o + 2) * w2..(o + 3) * w2],
+                        &h1[(o + 3) * w2..(o + 4) * w2],
                     );
                     for k in 0..4 {
                         let c = ((h1_bias[o + k] + sums[k]) >> 6).clamp(0, 127) as u32;
