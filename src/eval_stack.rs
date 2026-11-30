@@ -10,6 +10,78 @@ use cozy_chess::{Board, Color, Piece};
 
 pub const MAX_PLY: usize = 128;
 
+const COLORS: [Color; 2] = [Color::White, Color::Black];
+const PIECES: [Piece; 6] = [
+    Piece::Pawn,
+    Piece::Knight,
+    Piece::Bishop,
+    Piece::Rook,
+    Piece::Queen,
+    Piece::King,
+];
+
+struct FinnyEntry {
+    pieces: [[u64; 6]; 2],
+    acc: Vec<i32>,
+}
+impl FinnyEntry {
+    fn new(model: &Model) -> Self {
+        let mut acc = vec![0i32; model.width()];
+        match model {
+            Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
+                init_i16_to_i32(&mut acc, ft_bias);
+            }
+            Model::V64 { .. } => unreachable!(),
+        }
+        Self {
+            pieces: [[0u64; 6]; 2],
+            acc,
+        }
+    }
+}
+
+#[inline]
+fn finny_slot(kind: Kind, ctx: (usize, usize)) -> usize {
+    match kind {
+        Kind::Sf12 => ctx.0 / 641,
+        Kind::V9 => (ctx.0 / 768) * 2 + usize::from((ctx.1 & 7) != 0),
+        Kind::V64 => unreachable!(),
+    }
+}
+
+#[inline]
+fn apply_simple_delta(acc: &mut [i32], adds: &[usize], subs: &[usize], model: &Model) {
+    if subs.len() == 1 && adds.len() == 1 {
+        sub_add_i16_to_i32(acc, model.row_i16(subs[0]), model.row_i16(adds[0]));
+    } else if subs.len() == 2 && adds.len() == 1 {
+        sub2_add_i16_to_i32(
+            acc,
+            model.row_i16(subs[0]),
+            model.row_i16(subs[1]),
+            model.row_i16(adds[0]),
+        );
+    } else {
+        let mut idx = 0;
+        while idx + 4 <= adds.len() {
+            add4_i16_to_i32(
+                acc,
+                model.row_i16(adds[idx]),
+                model.row_i16(adds[idx + 1]),
+                model.row_i16(adds[idx + 2]),
+                model.row_i16(adds[idx + 3]),
+            );
+            idx += 4;
+        }
+        while idx < adds.len() {
+            add_i16_to_i32(acc, model.row_i16(adds[idx]));
+            idx += 1;
+        }
+        for &s in subs {
+            sub_i16_to_i32(acc, model.row_i16(s));
+        }
+    }
+}
+
 pub struct Frame {
     pub feats: [Vec<u16>; 2],
     board: Option<Board>,
@@ -38,6 +110,7 @@ impl Frame {
 
 pub struct EvalStack {
     frames: Vec<Frame>,
+    finny: [Vec<FinnyEntry>; 2],
 }
 impl EvalStack {
     pub fn new(model: &Model) -> Self {
@@ -45,7 +118,16 @@ impl EvalStack {
         for _ in 0..MAX_PLY {
             frames.push(Frame::new(model.width(), model.kind()));
         }
-        Self { frames }
+        let slots = match model.kind() {
+            Kind::Sf12 => 64,
+            Kind::V9 => 32,
+            Kind::V64 => 0,
+        };
+        let finny = [
+            (0..slots).map(|_| FinnyEntry::new(model)).collect(),
+            (0..slots).map(|_| FinnyEntry::new(model)).collect(),
+        ];
+        Self { frames, finny }
     }
     pub fn sync(&mut self, board: &Board, ply: usize, model: &Model) {
         assert!(ply < MAX_PLY);
@@ -111,83 +193,60 @@ impl EvalStack {
                 .and_then(|p| p.board.as_ref())
                 .filter(|b| features::simple_context(b, kind, view) == context);
             let acc = &mut current.integer[view * width..(view + 1) * width];
-            if let Some(p) = parent.filter(|_| parent_board.is_some()) {
-                acc.copy_from_slice(&p.integer[view * width..(view + 1) * width]);
-            } else {
-                match model {
-                    Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
-                        init_i16_to_i32(acc, ft_bias);
-                    }
-                    _ => unreachable!(),
-                }
-            }
             let mut adds = [0usize; 64];
             let mut subs = [0usize; 64];
             let mut n_add = 0usize;
             let mut n_sub = 0usize;
-            for (c, color) in [Color::White, Color::Black].into_iter().enumerate() {
-                for (ty, piece) in [
-                    Piece::Pawn,
-                    Piece::Knight,
-                    Piece::Bishop,
-                    Piece::Rook,
-                    Piece::Queen,
-                    Piece::King,
-                ]
-                .into_iter()
-                .take(types)
-                .enumerate()
-                {
-                    let new = board.colored_pieces(color, piece).0;
-                    let old = parent_board
-                        .map(|b| b.colored_pieces(color, piece).0)
-                        .unwrap_or(0);
-                    // Changes include both parts of castling, EP victim and promotion.
-                    // Null move: no changed pieces, just copy the accumulators.
-                    let mut rem = old & !new;
-                    while rem != 0 {
-                        let sq = rem.trailing_zeros() as usize;
-                        rem &= rem - 1;
-                        subs[n_sub] = features::simple_index(kind, view, context, c, ty, sq);
-                        n_sub += 1;
-                    }
-                    let mut ins = new & !old;
-                    while ins != 0 {
-                        let sq = ins.trailing_zeros() as usize;
-                        ins &= ins - 1;
-                        adds[n_add] = features::simple_index(kind, view, context, c, ty, sq);
-                        n_add += 1;
+
+            if let Some(p) = parent.filter(|_| parent_board.is_some()) {
+                acc.copy_from_slice(&p.integer[view * width..(view + 1) * width]);
+                let pb = parent_board.unwrap();
+                for (c, &color) in COLORS.iter().enumerate() {
+                    for (ty, &piece) in PIECES.iter().take(types).enumerate() {
+                        let new = board.colored_pieces(color, piece).0;
+                        let old = pb.colored_pieces(color, piece).0;
+                        let mut rem = old & !new;
+                        while rem != 0 {
+                            let sq = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            subs[n_sub] = features::simple_index(kind, view, context, c, ty, sq);
+                            n_sub += 1;
+                        }
+                        let mut ins = new & !old;
+                        while ins != 0 {
+                            let sq = ins.trailing_zeros() as usize;
+                            ins &= ins - 1;
+                            adds[n_add] = features::simple_index(kind, view, context, c, ty, sq);
+                            n_add += 1;
+                        }
                     }
                 }
-            }
-            if n_sub == 1 && n_add == 1 {
-                sub_add_i16_to_i32(acc, model.row_i16(subs[0]), model.row_i16(adds[0]));
-            } else if n_sub == 2 && n_add == 1 {
-                sub2_add_i16_to_i32(
-                    acc,
-                    model.row_i16(subs[0]),
-                    model.row_i16(subs[1]),
-                    model.row_i16(adds[0]),
-                );
+                apply_simple_delta(acc, &adds[..n_add], &subs[..n_sub], model);
             } else {
-                let mut idx = 0;
-                while idx + 4 <= n_add {
-                    add4_i16_to_i32(
-                        acc,
-                        model.row_i16(adds[idx]),
-                        model.row_i16(adds[idx + 1]),
-                        model.row_i16(adds[idx + 2]),
-                        model.row_i16(adds[idx + 3]),
-                    );
-                    idx += 4;
+                let entry = &mut self.finny[view][finny_slot(kind, context)];
+                for (c, &color) in COLORS.iter().enumerate() {
+                    for (ty, &piece) in PIECES.iter().take(types).enumerate() {
+                        let new = board.colored_pieces(color, piece).0;
+                        let old = entry.pieces[c][ty];
+                        entry.pieces[c][ty] = new;
+                        let mut rem = old & !new;
+                        while rem != 0 {
+                            let sq = rem.trailing_zeros() as usize;
+                            rem &= rem - 1;
+                            subs[n_sub] = features::simple_index(kind, view, context, c, ty, sq);
+                            n_sub += 1;
+                        }
+                        let mut ins = new & !old;
+                        while ins != 0 {
+                            let sq = ins.trailing_zeros() as usize;
+                            ins &= ins - 1;
+                            adds[n_add] = features::simple_index(kind, view, context, c, ty, sq);
+                            n_add += 1;
+                        }
+                    }
                 }
-                while idx < n_add {
-                    add_i16_to_i32(acc, model.row_i16(adds[idx]));
-                    idx += 1;
-                }
-                for &s in &subs[..n_sub] {
-                    sub_i16_to_i32(acc, model.row_i16(s));
-                }
+                apply_simple_delta(&mut entry.acc, &adds[..n_add], &subs[..n_sub], model);
+                acc.copy_from_slice(&entry.acc);
             }
         }
         current.board = Some(board.clone());
@@ -264,16 +323,16 @@ mod tests {
             ft[i * 512 + 1] = (i % 13) as i16 - 6;
         }
         let mut h1 = vec![0i8; 32 * 1024];
-        h1[0] = 64; // 1.0 * 64
+        h1[0] = 64;   // 1.0 * 64
         h1[512] = 32; // 0.5 * 64
         let mut out = vec![0i8; 8 * 48];
         for h in 0..8 {
             out[h * 48] = 64; // 1.0 * 64
         }
         Model::V9 {
-            ft_bias: vec![77; 512], // ~0.3 * 255
+            ft_bias: vec![77; 512],   // ~0.3 * 255
             ft,
-            h1_bias: vec![813; 32], // ~0.1 * 127 * 64
+            h1_bias: vec![813; 32],   // ~0.1 * 127 * 64
             h1,
             h2_bias: vec![0; 16],
             h2: vec![0; 16 * 32],
@@ -343,6 +402,16 @@ mod tests {
                 &model,
                 "7k/8/8/8/8/8/3K4/8 w - - 0 1",
                 &["d2e2", "h8g8", "e2e3"],
+            );
+        }
+    }
+    #[test]
+    fn finny_cache_cross_bucket_matches_fresh() {
+        for model in [network("stockfish12.gfnet"), synthetic_v9()] {
+            check_line(
+                &model,
+                "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
+                &["e1d1", "e8f8", "d1c1", "f8g8", "c1d1", "g8f8", "d1e1", "f8e8"],
             );
         }
     }
