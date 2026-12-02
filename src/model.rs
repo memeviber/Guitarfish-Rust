@@ -1,7 +1,8 @@
-//! Three explicitly versioned, pre-converted NNUE backends.
-//! Binary weights are data, not executable serialized objects.
+//! Three explicitly versioned, pre-converted NNUE backends with i16 accumulators
+//! and sparse transposed FC1 evaluation for V9.
 use crate::simd::{
-    clamp_u8_127, dot4_f32, dot4_u8_i8, dot_u8_i8, init_i16_to_i32, pool_clamp_mul, v9_activate,
+    clamp_u8_127_i16, dot4_f32, dot4_u8_i8, dot_u8_i8, fc1_v9_screlu, init_i16, pool_clamp_mul,
+    v9_activate_i16,
 };
 use std::fs;
 use std::path::Path;
@@ -14,6 +15,9 @@ pub enum Kind {
     V64,
     V9,
 }
+
+#[repr(align(32))]
+struct AlignedAct([u8; 2048]);
 
 pub enum Model {
     Sf12 {
@@ -101,6 +105,20 @@ impl<'a> Reader<'a> {
 }
 
 impl Model {
+    pub fn pack_v9_h1(h1: &[i8], width: usize) -> Vec<i8> {
+        let w2 = width * 2;
+        let n_chunks = w2 / 4;
+        let mut h1_t = vec![0i8; 32 * w2];
+        for o in 0..32 {
+            for c in 0..n_chunks {
+                for k in 0..4 {
+                    h1_t[c * 128 + o * 4 + k] = h1[o * w2 + c * 4 + k];
+                }
+            }
+        }
+        h1_t
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
         if let Some(s) = path.to_str() {
             let trimmed = s.trim();
@@ -185,7 +203,8 @@ impl Model {
                 let ft_bias = r.i16vec(width)?;
                 let ft = r.i16vec(12288 * width)?;
                 let h1_bias = r.i32vec(32)?;
-                let h1 = r.i8vec(32 * (2 * width))?;
+                let h1_raw = r.i8vec(32 * (2 * width))?;
+                let h1 = Self::pack_v9_h1(&h1_raw, width);
                 let h2_bias = r.i32vec(16)?;
                 let h2 = r.i8vec(16 * 32)?;
                 let out_bias = r.i32vec(8)?;
@@ -239,6 +258,7 @@ impl Model {
         }
     }
 
+    #[inline]
     pub fn row_i16(&self, idx: usize) -> &[i16] {
         match self {
             Model::Sf12 { ft, .. } => &ft[idx * 256..(idx + 1) * 256],
@@ -255,12 +275,12 @@ impl Model {
             _ => unreachable!(),
         }
     }
-    pub fn initialize(&self, accf: &mut [f32], acci: &mut [i32]) {
+    pub fn initialize(&self, accf: &mut [f32], acci: &mut [i16]) {
         match self {
             Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
                 let w = ft_bias.len();
                 for p in 0..2 {
-                    init_i16_to_i32(&mut acci[p * w..(p + 1) * w], ft_bias);
+                    init_i16(&mut acci[p * w..(p + 1) * w], ft_bias);
                 }
             }
             Model::V64 { ft_bias, .. } => {
@@ -273,7 +293,7 @@ impl Model {
     }
 
     #[inline]
-    pub fn eval(&self, floats: &[f32], ints: &[i32], stm: usize, piece_count: usize) -> i32 {
+    pub fn eval(&self, floats: &[f32], ints: &[i16], stm: usize, piece_count: usize) -> i32 {
         match self {
             Model::Sf12 {
                 h1_bias,
@@ -287,7 +307,7 @@ impl Model {
                 let mut input = [0u8; 512];
                 for p in 0..2 {
                     let s = (stm ^ p) * 256;
-                    clamp_u8_127(&ints[s..s + 256], &mut input[p * 256..(p + 1) * 256]);
+                    clamp_u8_127_i16(&ints[s..s + 256], &mut input[p * 256..(p + 1) * 256]);
                 }
                 let mut layer = [0u8; 32];
                 for o in (0..32).step_by(4) {
@@ -316,7 +336,6 @@ impl Model {
                             (out[o + k] as i32) * ((h2_bias[o + k] + sums[k]) >> 6).clamp(0, 127);
                     }
                 }
-                // SF12 integer-domain output, then PawnValueEg=208 centipawn scaling.
                 let native = value / 16;
                 ((native * 100) / 208).clamp(-28000, 28000)
             }
@@ -381,36 +400,20 @@ impl Model {
                 scale,
                 ..
             } => {
-                // QA = 255 -> clamp(0, 255)^2 >> 9 maps to [0, 127] (255^2 / 512 = 127.002),
-                // keeping all u8 activations <= 127 for AVX2 vpmaddubsw safety.
                 let w = ft_bias.len();
                 let w2 = w * 2;
-                let mut act_buf = [0u8; 2048];
-                let act = &mut act_buf[..w2];
+                let mut act_buf = AlignedAct([0u8; 2048]);
+                let act = &mut act_buf.0[..w2];
                 for p in 0..2 {
                     let s = (stm ^ p) * w;
-                    v9_activate(&ints[s..s + w], &mut act[p * w..(p + 1) * w]);
+                    v9_activate_i16(&ints[s..s + w], &mut act[p * w..(p + 1) * w]);
                 }
 
                 let mut hidden = [0u8; 48];
                 let (h1_slice, h2_slice) = hidden.split_at_mut(32);
 
-                // Layer 1: QH1 = 64 -> >> 6 yields scale 127.
-                for o in (0..32).step_by(4) {
-                    let sums = dot4_u8_i8(
-                        act,
-                        &h1[o * w2..(o + 1) * w2],
-                        &h1[(o + 1) * w2..(o + 2) * w2],
-                        &h1[(o + 2) * w2..(o + 3) * w2],
-                        &h1[(o + 3) * w2..(o + 4) * w2],
-                    );
-                    for k in 0..4 {
-                        let c = ((h1_bias[o + k] + sums[k]) >> 6).clamp(0, 127) as u32;
-                        h1_slice[o + k] = ((c * c) / 127) as u8;
-                    }
-                }
+                fc1_v9_screlu(act, h1, h1_bias, h1_slice);
 
-                // Layer 2: QH2 = 32 -> >> 5 yields scale 127.
                 for o in (0..16).step_by(4) {
                     let sums = dot4_u8_i8(
                         h1_slice,
@@ -429,7 +432,6 @@ impl Model {
                 let out_row = &out[bucket * 48..(bucket + 1) * 48];
                 let value = out_bias[bucket] + dot_u8_i8(&hidden, out_row);
 
-                // Pure integer rescaling: header scale = wdl_scale / q_out; hidden scale = 127.
                 let s_fixed = (scale * 1024.0).round() as i64;
                 (((value as i64 * s_fixed) / (127 * 1024)) as i32).clamp(-28000, 28000)
             }

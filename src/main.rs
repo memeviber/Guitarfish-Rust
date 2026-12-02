@@ -6,10 +6,10 @@ mod search;
 mod see;
 mod simd;
 
-use cozy_chess::util::{display_uci_move, parse_uci_move};
-use cozy_chess::{Board, Color};
+use cozy_chess::util::parse_uci_move;
+use cozy_chess::{Board, Color, Move};
 use model::Model;
-use search::{Limits, Table};
+use search::{format_move, Limits, SearchState, Table};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -17,6 +17,7 @@ use std::sync::{
     mpsc, Arc,
 };
 use std::thread;
+use std::time::Instant;
 
 const VERSION: &str = "0.4.0-rust";
 
@@ -81,12 +82,6 @@ fn scan_dir_for_gfnet(dir: &Path, keyword: &str) -> Option<PathBuf> {
     None
 }
 
-/// Smart resolution on disk:
-/// 1. Direct path / with .gfnet appended
-/// 2. Relative to exe_dir / with .gfnet appended
-/// 3. Inside models/ subfolder (both current dir and exe_dir)
-/// 4. Auto-discover any .gfnet in current dir, exe_dir, or models/
-/// 5. Fallback to "embedded"
 fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
     let trimmed = path_str.trim();
     if trimmed.is_empty()
@@ -101,8 +96,6 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
     if p.is_file() {
         return p;
     }
-
-    // Try appending .gfnet if user omitted extension
     if p.extension().is_none() {
         let with_ext = p.with_extension("gfnet");
         if with_ext.is_file() {
@@ -110,7 +103,6 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
         }
     }
 
-    // Check relative to executable directory
     let from_exe = exe_dir().join(trimmed);
     if from_exe.is_file() {
         return from_exe;
@@ -122,7 +114,6 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
         }
     }
 
-    // Check in candidate directories
     let candidate_dirs = [
         PathBuf::from("."),
         exe_dir(),
@@ -143,7 +134,6 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
         }
     }
 
-    // Auto-discover any .gfnet file matching variant, then any .gfnet at all
     for dir in &candidate_dirs {
         if let Some(found) = scan_dir_for_gfnet(dir, variant) {
             say(format!(
@@ -163,7 +153,6 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
         }
     }
 
-    // If no file exists on disk, safely fall back to embedded network
     PathBuf::from("embedded")
 }
 
@@ -200,7 +189,24 @@ fn parse_args() -> (String, Option<String>) {
     (variant, eval_file)
 }
 
-fn parse_position(command: &str) -> Result<(Board, Vec<u64>), String> {
+#[inline]
+fn parse_move_flex(board: &Board, move_str: &str, chess960: bool) -> Result<Move, ()> {
+    if chess960 {
+        if let Ok(mv) = move_str.parse::<Move>() {
+            if board.is_legal(mv) {
+                return Ok(mv);
+            }
+        }
+    }
+    let mv = parse_uci_move(board, move_str).map_err(|_| ())?;
+    if board.is_legal(mv) {
+        Ok(mv)
+    } else {
+        Err(())
+    }
+}
+
+fn parse_position(command: &str, chess960: bool) -> Result<(Board, Vec<u64>), String> {
     let args: Vec<&str> = command.split_whitespace().collect();
     if args.len() < 2 {
         return Err("Expected position startpos|fen".into());
@@ -236,11 +242,8 @@ fn parse_position(command: &str) -> Result<(Board, Vec<u64>), String> {
     }
     let mut hashes = vec![search::repetition_key(&board)];
     for move_str in &args[i..] {
-        let mv =
-            parse_uci_move(&board, move_str).map_err(|_| format!("Bad UCI move: {move_str}"))?;
-        if !board.is_legal(mv) {
-            return Err(format!("Illegal move: {move_str}"));
-        }
+        let mv = parse_move_flex(&board, move_str, chess960)
+            .map_err(|_| format!("Illegal/bad UCI move: {move_str}"))?;
         board.play_unchecked(mv);
         hashes.push(search::repetition_key(&board));
     }
@@ -254,8 +257,16 @@ fn option_parts(cmd: &str) -> Option<(String, String)> {
     Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
 }
 
-fn parse_go(cmd: &str, board: &Board, overhead: u64) -> Limits {
+fn parse_go(
+    cmd: &str,
+    board: &Board,
+    overhead: u64,
+    chess960: bool,
+    threads: usize,
+) -> Limits {
     let mut l = Limits::default();
+    l.chess960 = chess960;
+    l.threads = threads;
     let mut wtime = None;
     let mut btime = None;
     let mut winc = 0u64;
@@ -292,8 +303,8 @@ fn parse_go(cmd: &str, board: &Board, overhead: u64) -> Limits {
                 {
                     break;
                 }
-                if let Ok(m) = parse_uci_move(board, args[i]) {
-                    if board.is_legal(m) && !root.contains(&m) {
+                if let Ok(m) = parse_move_flex(board, args[i], chess960) {
+                    if !root.contains(&m) {
                         root.push(m);
                     }
                 }
@@ -369,19 +380,53 @@ fn perft(board: &Board, depth: u8) -> u64 {
     total
 }
 
-fn perft_command(board: &Board, depth: u8) {
+fn perft_command(board: &Board, depth: u8, chess960: bool) {
     let mut total = 0u64;
     board.generate_moves(|moves| {
         for mv in moves {
             let mut b = board.clone();
             b.play_unchecked(mv);
             let nodes = perft(&b, depth.saturating_sub(1));
-            say(format!("{}: {}", display_uci_move(board, mv), nodes));
+            say(format!("{}: {}", format_move(board, mv, chess960), nodes));
             total += nodes;
         }
         false
     });
     say(format!("Nodes searched: {total}"));
+}
+
+fn bench_command(model: &Model, tt: &mut Table, state: &mut SearchState, depth: u8, threads: usize) {
+    const BENCH_FENS: [&str; 8] = [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+        "2r2rk1/pp2bppp/2n1pn2/3p4/3P4/2NBPN2/PP3PPP/2R2RK1 w - - 0 14",
+        "r1b2r2/pp1nbp1k/2p1p1p1/q7/2PPRB2/1R1B3P/P4PP1/3Q2K1 w - - 0 19",
+    ];
+    let stop = AtomicBool::new(false);
+    let mut total_nodes = 0u64;
+    let started = Instant::now();
+    for fen in BENCH_FENS {
+        let board: Board = fen.parse().unwrap();
+        let mut lim = Limits::default();
+        lim.depth = Some(depth);
+        lim.threads = threads;
+        lim.silent = true;
+        if let Some((_, nodes)) =
+            search::think(model, tt, state, &board, &[], lim, &stop)
+        {
+            total_nodes += nodes;
+        }
+    }
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let nps = total_nodes.saturating_mul(1000) / elapsed_ms;
+    say(format!(
+        "info string bench depth={} threads={} nodes={} time={}ms nps={}",
+        depth, threads, total_nodes, elapsed_ms, nps
+    ));
 }
 
 fn main() {
@@ -422,9 +467,12 @@ fn run() {
     let mut board = Board::default();
     let mut hashes = vec![search::repetition_key(&board)];
     let mut hash_mb = 256usize;
+    let mut threads = 1usize;
     let mut overhead = 100u64;
     let mut selective = true;
+    let mut chess960 = false;
     let mut tt = Table::new(hash_mb);
+    let mut search_state = SearchState::new(threads);
     let stop = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<String>();
     let input_stop = stop.clone();
@@ -464,10 +512,11 @@ fn run() {
             ));
             say("id author Guitarfish Project");
             say("option name Hash type spin default 256 min 1 max 4096");
-            say("option name Threads type spin default 1 min 1 max 1");
+            say("option name Threads type spin default 1 min 1 max 256");
             say("option name Move Overhead type spin default 100 min 0 max 5000");
             say("option name Ponder type check default false");
             say("option name Selective type check default true");
+            say("option name UCI_Chess960 type check default false");
             say("option name Clear Hash type button");
             say(format!(
                 "option name EvalFile type string default {}",
@@ -482,6 +531,7 @@ fn run() {
             say("readyok");
         } else if cmd == "ucinewgame" {
             tt.clear();
+            search_state.clear();
             board = Board::default();
             hashes = vec![search::repetition_key(&board)];
         } else if cmd.starts_with("setoption ") {
@@ -495,14 +545,22 @@ fn run() {
                         }
                     }
                     "threads" => {
-                        if value != "1" {
-                            say("info string This build supports Threads=1 only");
+                        if let Ok(v) = value.parse::<usize>() {
+                            threads = v.clamp(1, 256);
+                            search_state.resize(threads);
+                            say(format!("info string Threads {}", threads));
                         }
                     }
-                    "clear hash" => tt.clear(),
+                    "clear hash" => {
+                        tt.clear();
+                        search_state.clear();
+                    }
                     "selective" => {
                         selective = value.eq_ignore_ascii_case("true");
                         tt.clear();
+                    }
+                    "uci_chess960" => {
+                        chess960 = value.eq_ignore_ascii_case("true");
                     }
                     "move overhead" => {
                         if let Ok(v) = value.parse::<u64>() {
@@ -535,6 +593,7 @@ fn run() {
                                     path.to_string_lossy().to_string()
                                 };
                                 tt.clear();
+                                search_state.clear();
                                 if name == "evalmodel" {
                                     variant = value.clone();
                                 }
@@ -553,7 +612,7 @@ fn run() {
                 }
             }
         } else if cmd.starts_with("position ") {
-            match parse_position(cmd) {
+            match parse_position(cmd, chess960) {
                 Ok((next, history)) => {
                     board = next;
                     hashes = history;
@@ -563,13 +622,13 @@ fn run() {
         } else if cmd.starts_with("go ") || cmd == "go" {
             if let Some(rest) = cmd.strip_prefix("go perft ") {
                 if let Ok(d) = rest.parse::<u8>() {
-                    perft_command(&board, d.clamp(1, 7));
+                    perft_command(&board, d.clamp(1, 7), chess960);
                 }
                 continue;
             }
-            let mut limits = parse_go(cmd, &board, overhead);
+            let mut limits = parse_go(cmd, &board, overhead, chess960, threads);
             limits.selective = selective;
-            let _ = search::think(&model, &mut tt, &board, &hashes, limits, &stop);
+            let _ = search::think(&model, &mut tt, &mut search_state, &board, &hashes, limits, &stop);
         } else if cmd == "stop" || cmd == "ponderhit" {
             // Handled via atomic flag
         } else if cmd == "d" {
@@ -582,12 +641,14 @@ fn run() {
                 model.name(),
                 stack.eval(&board, 0, &model)
             ));
-        } else if cmd == "bench" {
-            say(format!(
-                "info string {}: NNUE {}; please run 'go depth N' for benchmarking",
-                VERSION,
-                model.name()
-            ));
+        } else if cmd == "bench" || cmd.starts_with("bench ") {
+            let depth = cmd
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(8)
+                .clamp(1, 16);
+            bench_command(&model, &mut tt, &mut search_state, depth, threads);
         } else {
             say(format!("info string Unknown command: {cmd}"));
         }
@@ -617,15 +678,27 @@ mod tests {
     #[test]
     fn uci_castling_and_ep() {
         let (b, h) =
-            parse_position("position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1").unwrap();
+            parse_position("position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1", false)
+                .unwrap();
         assert_eq!(h.len(), 8);
         assert_eq!(b.side_to_move(), Color::Black);
-        assert!(parse_position("position startpos moves e2e5").is_err());
+        assert!(parse_position("position startpos moves e2e5", false).is_err());
+    }
+    #[test]
+    fn uci_chess960_dfrc_shredder() {
+        let (b, _) = parse_position(
+            "position fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w HAha - 0 1 moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1h1",
+            true,
+        )
+        .unwrap();
+        assert_eq!(b.side_to_move(), Color::Black);
+        let king_sq = b.king(Color::White);
+        assert_eq!(king_sq, cozy_chess::Square::G1);
     }
     #[test]
     fn clock_go_limits() {
         let b = Board::default();
-        let l = parse_go("go wtime 5000 btime 5000 winc 2000 binc 2000", &b, 100);
+        let l = parse_go("go wtime 5000 btime 5000 winc 2000 binc 2000", &b, 100, false, 1);
         assert!(l.soft_ms.unwrap() <= l.hard_ms.unwrap());
         assert!(l.hard_ms.unwrap() < 2000);
     }

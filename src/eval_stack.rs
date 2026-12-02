@@ -1,10 +1,8 @@
-//! Reusable per-ply feature lists and accumulators: no heap allocation on
-//! incremental row updates. The feature extractor itself is called once per node.
+//! Reusable per-ply feature lists and i16 accumulators with half-size Finny cache.
 use crate::features;
 use crate::model::{Kind, Model};
 use crate::simd::{
-    add4_i16_to_i32, add_f32, add_i16_to_i32, init_i16_to_i32, sub2_add_i16_to_i32,
-    sub_add_i16_to_i32, sub_f32, sub_i16_to_i32,
+    add4_i16, add_f32, add_i16, init_i16, sub2_add_i16, sub_add_i16, sub_f32, sub_i16,
 };
 use cozy_chess::{Board, Color, Piece};
 
@@ -22,14 +20,14 @@ const PIECES: [Piece; 6] = [
 
 struct FinnyEntry {
     pieces: [[u64; 6]; 2],
-    acc: Vec<i32>,
+    acc: Vec<i16>,
 }
 impl FinnyEntry {
     fn new(model: &Model) -> Self {
-        let mut acc = vec![0i32; model.width()];
+        let mut acc = vec![0i16; model.width()];
         match model {
             Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
-                init_i16_to_i32(&mut acc, ft_bias);
+                init_i16(&mut acc, ft_bias);
             }
             Model::V64 { .. } => unreachable!(),
         }
@@ -50,11 +48,11 @@ fn finny_slot(kind: Kind, ctx: (usize, usize)) -> usize {
 }
 
 #[inline]
-fn apply_simple_delta(acc: &mut [i32], adds: &[usize], subs: &[usize], model: &Model) {
+fn apply_simple_delta(acc: &mut [i16], adds: &[usize], subs: &[usize], model: &Model) {
     if subs.len() == 1 && adds.len() == 1 {
-        sub_add_i16_to_i32(acc, model.row_i16(subs[0]), model.row_i16(adds[0]));
+        sub_add_i16(acc, model.row_i16(subs[0]), model.row_i16(adds[0]));
     } else if subs.len() == 2 && adds.len() == 1 {
-        sub2_add_i16_to_i32(
+        sub2_add_i16(
             acc,
             model.row_i16(subs[0]),
             model.row_i16(subs[1]),
@@ -63,7 +61,7 @@ fn apply_simple_delta(acc: &mut [i32], adds: &[usize], subs: &[usize], model: &M
     } else {
         let mut idx = 0;
         while idx + 4 <= adds.len() {
-            add4_i16_to_i32(
+            add4_i16(
                 acc,
                 model.row_i16(adds[idx]),
                 model.row_i16(adds[idx + 1]),
@@ -73,11 +71,11 @@ fn apply_simple_delta(acc: &mut [i32], adds: &[usize], subs: &[usize], model: &M
             idx += 4;
         }
         while idx < adds.len() {
-            add_i16_to_i32(acc, model.row_i16(adds[idx]));
+            add_i16(acc, model.row_i16(adds[idx]));
             idx += 1;
         }
         for &s in subs {
-            sub_i16_to_i32(acc, model.row_i16(s));
+            sub_i16(acc, model.row_i16(s));
         }
     }
 }
@@ -86,7 +84,7 @@ pub struct Frame {
     pub feats: [Vec<u16>; 2],
     board: Option<Board>,
     pub float: Vec<f32>,
-    pub integer: Vec<i32>,
+    pub integer: Vec<i16>,
 }
 impl Frame {
     fn new(width: usize, kind: Kind) -> Self {
@@ -251,6 +249,7 @@ impl EvalStack {
         }
         current.board = Some(board.clone());
     }
+    #[inline]
     pub fn eval(&self, board: &Board, ply: usize, model: &Model) -> i32 {
         let frame = &self.frames[ply];
         let stm = usize::from(board.side_to_move() == cozy_chess::Color::Black);
@@ -275,8 +274,6 @@ mod tests {
     }
     #[test]
     fn original_python_evaluation_goldens() {
-        // Goldens produced by tools/generate_eval_goldens.py from the
-        // original Python/Numba evaluator, before the Rust port.
         let cases = [
             (
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -308,7 +305,7 @@ mod tests {
                 stack.sync(&board, 0, &model);
                 let actual = stack.eval(&board, 0, &model);
                 let expected = if sf { expected_sf } else { expected_gm };
-                let tolerance = if sf { 0 } else { 3 }; // float32/rounding order
+                let tolerance = if sf { 0 } else { 3 };
                 assert!(
                     (actual - expected).abs() <= tolerance,
                     "{file}: FEN {fen}: expected {expected}, found {actual}"
@@ -323,17 +320,17 @@ mod tests {
             ft[i * 512 + 1] = (i % 13) as i16 - 6;
         }
         let mut h1 = vec![0i8; 32 * 1024];
-        h1[0] = 64;   // 1.0 * 64
-        h1[512] = 32; // 0.5 * 64
+        h1[0] = 64;
+        h1[512] = 32;
         let mut out = vec![0i8; 8 * 48];
         for h in 0..8 {
-            out[h * 48] = 64; // 1.0 * 64
+            out[h * 48] = 64;
         }
         Model::V9 {
-            ft_bias: vec![77; 512],   // ~0.3 * 255
+            ft_bias: vec![77; 512],
             ft,
-            h1_bias: vec![813; 32],   // ~0.1 * 127 * 64
-            h1,
+            h1_bias: vec![813; 32],
+            h1: Model::pack_v9_h1(&h1, 512),
             h2_bias: vec![0; 16],
             h2: vec![0; 16 * 32],
             out_bias: (0..8)

@@ -33,9 +33,6 @@ fn bit_pop(mut b: u64, mut f: impl FnMut(usize)) {
         b &= b - 1;
     }
 }
-// #[inline] fn piece_idx(piece:Piece)->usize {match piece {
-//     Piece::Pawn=>0,Piece::Knight=>1,Piece::Bishop=>2,Piece::Rook=>3,Piece::Queen=>4,Piece::King=>5,
-// }}
 #[inline]
 fn bucket8(sq: usize) -> usize {
     let f = (sq & 7).min(7 - (sq & 7));
