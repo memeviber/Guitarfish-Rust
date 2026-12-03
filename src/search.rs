@@ -12,6 +12,7 @@ use cozy_chess::{
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use std::mem::MaybeUninit;
 
 const INF: i32 = 32000;
 const MATE: i32 = 31000;
@@ -23,7 +24,7 @@ const MAX_MOVES: usize = 256;
 const HISTORY_LIMIT: i32 = 16384;
 const CORR_SIZE: usize = 16384;
 const CORR_MAX: i32 = 16384;
-const UNKNOWN_SEE: i32 = i32::MIN;
+const UNKNOWN_SEE: i16 = i16::MIN;
 const EMPTY: Move = Move {
     from: Square::A1,
     to: Square::A1,
@@ -65,20 +66,7 @@ impl Entry {
         if self.best == 0 {
             return None;
         }
-        let from = Square::try_index((self.best & 63) as usize)?;
-        let to = Square::try_index(((self.best >> 6) & 63) as usize)?;
-        let promotion = match (self.best >> 12) & 7 {
-            1 => Some(Piece::Knight),
-            2 => Some(Piece::Bishop),
-            3 => Some(Piece::Rook),
-            4 => Some(Piece::Queen),
-            _ => None,
-        };
-        Some(Move {
-            from,
-            to,
-            promotion,
-        })
+        Some(Self::decode_move(self.best))
     }
     #[inline]
     fn value(self, ply: usize) -> i32 {
@@ -132,6 +120,23 @@ impl Entry {
             clock_b: ((data >> 58) & 31) as u8,
             age: kw as u8,
             tt_pv: (data >> 63) != 0,
+        }
+    }
+    #[inline]
+    fn decode_move(raw: u16) -> Move {
+        let from = Square::try_index((raw & 63) as usize).unwrap();
+        let to = Square::try_index(((raw >> 6) & 63) as usize).unwrap();
+        let promotion = match (raw >> 12) & 7 {
+            1 => Some(Piece::Knight),
+            2 => Some(Piece::Bishop),
+            3 => Some(Piece::Rook),
+            4 => Some(Piece::Queen),
+            _ => None,
+        };
+        Move {
+            from,
+            to,
+            promotion,
         }
     }
 }
@@ -584,27 +589,35 @@ fn gravity(old: i16, bonus: i32) -> i16 {
         as i16
 }
 
+#[inline]
+fn see_i16(b: &Board, m: Move) -> i16 {
+    see(b, m).clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16
+}
+
 #[derive(Clone, Copy)]
 struct Scored {
-    mv: Move,
+    mv: u16,
+    exchange: i16,
     score: i32,
-    exchange: i32,
 }
-const EMPTY_SCORED: Scored = Scored {
-    mv: EMPTY,
-    score: 0,
-    exchange: UNKNOWN_SEE,
-};
+impl Scored {
+    #[inline]
+    fn move_val(self) -> Move {
+        Entry::decode_move(self.mv)
+    }
+}
 
-struct MoveList {
-    data: [Scored; MAX_MOVES],
+struct MoveBuf<const N: usize> {
+    data: [MaybeUninit<Scored>; N],
     len: usize,
     any_legal: bool,
 }
-impl MoveList {
+type MoveList = MoveBuf<MAX_MOVES>;
+
+impl<const N: usize> MoveBuf<N> {
     fn new(b: &Board, noisy: bool) -> Self {
         let mut list = Self {
-            data: [EMPTY_SCORED; MAX_MOVES],
+            data: [MaybeUninit::uninit(); N],
             len: 0,
             any_legal: false,
         };
@@ -627,23 +640,40 @@ impl MoveList {
                 }
             }
             for mv in group {
-                assert!(list.len < MAX_MOVES, "legal move buffer overflow");
-                list.data[list.len].mv = mv;
+                assert!(list.len < N, "legal move buffer overflow");
+                list.data[list.len].write(Scored {
+                    mv: Entry::encode_move(Some(mv)),
+                    exchange: UNKNOWN_SEE,
+                    score: 0,
+                });
                 list.len += 1;
             }
             false
         });
         list
     }
+    #[inline]
+    fn items(&self) -> &[Scored] {
+        // Safety: `data[..len]` is initialized via `.write(...)` whenever `len` increases.
+        unsafe { std::slice::from_raw_parts(self.data.as_ptr().cast::<Scored>(), self.len) }
+    }
+    #[inline]
+    fn items_mut(&mut self) -> &mut [Scored] {
+        // Safety: `data[..len]` is initialized via `.write(...)` whenever `len` increases.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.data.as_mut_ptr().cast::<Scored>(), self.len)
+        }
+    }
     fn pick(&mut self, i: usize) -> Scored {
+        let items = self.items_mut();
         let mut best = i;
-        for j in i + 1..self.len {
-            if self.data[j].score > self.data[best].score {
+        for j in i + 1..items.len() {
+            if items[j].score > items[best].score {
                 best = j;
             }
         }
-        self.data.swap(best, i);
-        self.data[i]
+        items.swap(best, i);
+        items[i]
     }
 }
 
@@ -799,24 +829,25 @@ impl<'a> Worker<'a> {
             h.cont[ci] = gravity(h.cont[ci], bonus);
         }
     }
-    fn score_moves(
+    fn score_moves<const N: usize>(
         &self,
         b: &Board,
-        list: &mut MoveList,
+        list: &mut MoveBuf<N>,
         ttmove: Option<Move>,
         ply: usize,
         threatened: u64,
     ) -> bool {
-        let defer = ttmove.is_some_and(|m| list.data[..list.len].iter().any(|v| v.mv == m));
+        let tt_raw = ttmove.map(|m| Entry::encode_move(Some(m)));
+        let defer = tt_raw.is_some_and(|raw| list.items().iter().any(|v| v.mv == raw));
         let counter = self.frames[ply]
             .previous
             .and_then(|p| self.history.counter[p]);
-        for v in &mut list.data[..list.len] {
-            let m = v.mv;
-            if Some(m) == ttmove {
+        for v in list.items_mut() {
+            if Some(v.mv) == tt_raw {
                 v.score = 2_000_000_000;
                 continue;
             }
+            let m = v.move_val();
             let cap = capture(b, m);
             if cap.is_some() || m.promotion.is_some() {
                 v.score = 16 * cap.map(value).unwrap_or(0) - value(b.piece_on(m.from).unwrap())
@@ -825,7 +856,7 @@ impl<'a> Worker<'a> {
                     v.score += self.history.cap[piece_to(b, m) * 6 + c as usize] as i32;
                 }
                 if !defer {
-                    v.exchange = see(b, m);
+                    v.exchange = see_i16(b, m);
                     v.score += if v.exchange >= 0 { 1_000_000 } else { -100_000 };
                 }
             } else if self.killers[ply][0] == Some(m) {
@@ -840,10 +871,14 @@ impl<'a> Worker<'a> {
         }
         defer
     }
-    fn finish_see(&self, b: &Board, list: &mut MoveList) {
-        for v in &mut list.data[1..list.len] {
-            if tactical(b, v.mv) {
-                v.exchange = see(b, v.mv);
+    fn finish_see<const N: usize>(&self, b: &Board, list: &mut MoveBuf<N>) {
+        if list.len <= 1 {
+            return;
+        }
+        for v in &mut list.items_mut()[1..] {
+            let m = v.move_val();
+            if tactical(b, m) {
+                v.exchange = see_i16(b, m);
                 v.score += if v.exchange >= 0 { 1_000_000 } else { -100_000 };
             }
         }
@@ -971,7 +1006,7 @@ impl<'a> Worker<'a> {
                 self.finish_see(b, &mut moves);
             }
             let v = moves.pick(i);
-            let m = v.mv;
+            let m = v.move_val();
             let mut child = b.clone();
             child.play_unchecked(m);
             let gives_check = !child.checkers().is_empty();
@@ -979,7 +1014,7 @@ impl<'a> Worker<'a> {
                 let exchange = if v.exchange == UNKNOWN_SEE {
                     see(b, m)
                 } else {
-                    v.exchange
+                    v.exchange as i32
                 };
                 if exchange < (if gives_check { -100 } else { 0 }) {
                     continue;
@@ -1180,18 +1215,18 @@ impl<'a> Worker<'a> {
                     && tscore < pb
             });
             if depth >= 5 && pb.abs() < MATE_THRESHOLD && !skip {
-                let mut caps = MoveList::new(b, true);
+                let mut caps = MoveBuf::<96>::new(b, true);
                 let defer = self.score_moves(b, &mut caps, ttmove, ply, 0);
                 for i in 0..caps.len {
                     if i == 1 && defer {
                         self.finish_see(b, &mut caps);
                     }
                     let v = caps.pick(i);
-                    let m = v.mv;
+                    let m = v.move_val();
                     let ex = if v.exchange == UNKNOWN_SEE {
                         see(b, m)
                     } else {
-                        v.exchange
+                        v.exchange as i32
                     };
                     if ex < (pb - static_eval).max(0) {
                         continue;
@@ -1282,7 +1317,7 @@ impl<'a> Worker<'a> {
         let mut bm = None;
         let mut searched = 0usize;
         let mut quiet_count = 0i32;
-        let mut tried = [EMPTY; MAX_MOVES];
+        let mut tried = [MaybeUninit::<Move>::uninit(); MAX_MOVES];
         let mut tried_len = 0usize;
 
         for i in 0..moves.len {
@@ -1290,7 +1325,7 @@ impl<'a> Worker<'a> {
                 self.finish_see(b, &mut moves);
             }
             let v = moves.pick(i);
-            let m = v.mv;
+            let m = v.move_val();
             if Some(m) == excluded
                 || root && self.root_moves.as_ref().is_some_and(|r| !r.contains(&m))
             {
@@ -1333,7 +1368,7 @@ impl<'a> Worker<'a> {
                     let ex = if v.exchange == UNKNOWN_SEE {
                         see(b, m)
                     } else {
-                        v.exchange
+                        v.exchange as i32
                     };
                     if ex
                         < (if quiet {
@@ -1418,7 +1453,7 @@ impl<'a> Worker<'a> {
             let s = -r?;
             searched += 1;
             if quiet {
-                tried[tried_len] = m;
+                tried[tried_len].write(m);
                 tried_len += 1;
             }
             if s > best {
@@ -1440,7 +1475,9 @@ impl<'a> Worker<'a> {
                             if let Some(p) = self.frames[ply].previous {
                                 self.history.counter[p] = Some(m);
                             }
-                            for &other in &tried[..tried_len - 1] {
+                            for slot in &tried[..tried_len - 1] {
+                                // Safety: `tried[..tried_len]` is initialized before `tried_len` advances.
+                                let other = unsafe { slot.assume_init() };
                                 self.update_quiet(b, other, ply, -bonus, threatened);
                             }
                         } else if let Some(c) = cap {
@@ -1774,9 +1811,10 @@ pub fn think(
     }
     let root_rep = reps.len() - 1;
     let legal = MoveList::new(b, false);
-    let allowed = legal.data[..legal.len]
+    let allowed = legal
+        .items()
         .iter()
-        .map(|v| v.mv)
+        .map(|v| v.move_val())
         .find(|m| limits.root_moves.as_ref().map_or(true, |r| r.contains(m)));
     let Some(fallback) = allowed else {
         if !limits.silent {
@@ -1964,7 +2002,7 @@ mod tests {
         let b: Board = "4k3/P7/8/3pP3/8/8/8/4K3 w - d6 0 1".parse().unwrap();
         let l = MoveList::new(&b, true);
         assert_eq!(l.len, 5);
-        assert!(l.data[..l.len].iter().all(|m| tactical(&b, m.mv)));
+        assert!(l.items().iter().all(|m| tactical(&b, m.move_val())));
     }
     #[test]
     fn insufficient_same_color() {
@@ -1973,15 +2011,16 @@ mod tests {
     }
     #[test]
     fn picker_score_alignment() {
+        assert_eq!(std::mem::size_of::<Scored>(), 8);
         let b = Board::default();
         let mut l = MoveList::new(&b, false);
-        for i in 0..l.len {
-            l.data[i].score = i as i32;
-            l.data[i].exchange = i as i32;
+        for (i, item) in l.items_mut().iter_mut().enumerate() {
+            item.score = i as i32;
+            item.exchange = i as i16;
         }
         let v = l.pick(0);
         assert_eq!(v.score, 19);
-        assert_eq!(v.exchange, l.data[0].exchange);
+        assert_eq!(v.exchange, l.items()[0].exchange);
     }
 
     fn test_worker<'a>(
