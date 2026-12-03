@@ -3,3 +3,5 @@ target/
 CCRL_SETUP.md
 PORT_STATUS.md
 SHA256SUMS.txt
+*.exe
+config.json
