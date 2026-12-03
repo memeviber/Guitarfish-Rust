@@ -408,7 +408,9 @@ mod tests {
             check_line(
                 &model,
                 "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
-                &["e1d1", "e8f8", "d1c1", "f8g8", "c1d1", "g8f8", "d1e1", "f8e8"],
+                &[
+                    "e1d1", "e8f8", "d1c1", "f8g8", "c1d1", "g8f8", "d1e1", "f8e8",
+                ],
             );
         }
     }

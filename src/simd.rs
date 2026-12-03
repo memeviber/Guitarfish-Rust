@@ -102,7 +102,10 @@ mod avx {
             acc[0] = dpbusd(acc[0], ld(ap.add(i)), ld(bp.add(i)));
             i += 32;
         }
-        let s = _mm256_add_epi32(_mm256_add_epi32(acc[0], acc[1]), _mm256_add_epi32(acc[2], acc[3]));
+        let s = _mm256_add_epi32(
+            _mm256_add_epi32(acc[0], acc[1]),
+            _mm256_add_epi32(acc[2], acc[3]),
+        );
         let mut s = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
         if i + 16 <= n {
             let p = _mm_maddubs_epi16(
@@ -233,13 +236,19 @@ mod avx {
 
     #[inline(always)]
     pub unsafe fn v9_act(v: __m256i) -> __m256i {
-        let c = _mm256_min_epi16(_mm256_max_epi16(v, _mm256_setzero_si256()), _mm256_set1_epi16(255));
+        let c = _mm256_min_epi16(
+            _mm256_max_epi16(v, _mm256_setzero_si256()),
+            _mm256_set1_epi16(255),
+        );
         _mm256_srli_epi16(_mm256_mullo_epi16(c, c), 9)
     }
 
     #[inline(always)]
     pub unsafe fn clamp127_v(v: __m256i) -> __m256i {
-        _mm256_min_epi16(_mm256_max_epi16(v, _mm256_setzero_si256()), _mm256_set1_epi16(127))
+        _mm256_min_epi16(
+            _mm256_max_epi16(v, _mm256_setzero_si256()),
+            _mm256_set1_epi16(127),
+        )
     }
 
     /// Maps i16 -> u8 with `f` (vector) / `tail` (scalar remainder).
@@ -303,7 +312,10 @@ pub fn dot_u8_i8(a: &[u8], b: &[i8]) -> i32 {
     debug_assert!(a.iter().all(|&v| v <= 127));
     avx2!(
         avx::dot_u8_i8(a, b),
-        a.iter().zip(b).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>()
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| x as i32 * y as i32)
+            .sum::<i32>()
     )
 }
 
@@ -315,7 +327,12 @@ pub fn dot4_u8_i8(a: &[u8], w0: &[i8], w1: &[i8], w2: &[i8], w3: &[i8]) -> [i32;
     debug_assert!(a.iter().all(|&v| v <= 127));
     avx2!(
         avx::dot4_u8_i8(a, [w0, w1, w2, w3]),
-        [dot_u8_i8(a, w0), dot_u8_i8(a, w1), dot_u8_i8(a, w2), dot_u8_i8(a, w3)]
+        [
+            dot_u8_i8(a, w0),
+            dot_u8_i8(a, w1),
+            dot_u8_i8(a, w2),
+            dot_u8_i8(a, w3)
+        ]
     )
 }
 
@@ -329,7 +346,11 @@ fn fc1_v9_screlu_scalar(act: &[u8], h1_t: &[i8], bias: &[i32], out: &mut [u8]) {
         }
         let w = &h1_t[c * 128..(c + 1) * 128];
         for (s, wo) in sums.iter_mut().zip(w.chunks_exact(4)) {
-            *s += a.iter().zip(wo).map(|(&x, &y)| x as i32 * y as i32).sum::<i32>();
+            *s += a
+                .iter()
+                .zip(wo)
+                .map(|(&x, &y)| x as i32 * y as i32)
+                .sum::<i32>();
         }
     }
     for (o, s) in out.iter_mut().zip(sums) {
@@ -382,11 +403,14 @@ pub fn v9_activate_i16(src: &[i16], dst: &mut [u8]) {
 #[inline]
 pub fn clamp_u8_127_i16(src: &[i16], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
-    avx2!(avx::i16_to_u8(src, dst, |v| avx::clamp127_v(v), clamp127), {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = clamp127(s);
+    avx2!(
+        avx::i16_to_u8(src, dst, |v| avx::clamp127_v(v), clamp127),
+        {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = clamp127(s);
+            }
         }
-    })
+    )
 }
 
 #[inline]
@@ -438,7 +462,10 @@ pub fn sub2_add_i16(acc: &mut [i16], sub1: &[i16], sub2: &[i16], add: &[i16]) {
     let n = acc.len();
     let (s1, s2, r) = (&sub1[..n], &sub2[..n], &add[..n]);
     for i in 0..n {
-        acc[i] = acc[i].wrapping_add(r[i]).wrapping_sub(s1[i]).wrapping_sub(s2[i]);
+        acc[i] = acc[i]
+            .wrapping_add(r[i])
+            .wrapping_sub(s1[i])
+            .wrapping_sub(s2[i]);
     }
 }
 
@@ -484,7 +511,11 @@ mod tests {
         for n in 0..=300usize {
             let a: Vec<u8> = (0..n).map(|i| ((i * 31 + 5) % 128) as u8).collect();
             let w: Vec<Vec<i8>> = (0..4usize)
-                .map(|r| (0..n).map(|c| (((c * (r + 3) * 17 + r) % 256) as i32 - 128) as i8).collect())
+                .map(|r| {
+                    (0..n)
+                        .map(|c| (((c * (r + 3) * 17 + r) % 256) as i32 - 128) as i8)
+                        .collect()
+                })
                 .collect();
             let d4 = dot4_u8_i8(&a, &w[0], &w[1], &w[2], &w[3]);
             for r in 0..4 {
@@ -502,11 +533,19 @@ mod tests {
         for n in [0usize, 1, 7, 8, 15, 16, 17, 31, 64, 100, 1027] {
             let a: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).sin()).collect();
             let w: Vec<Vec<f32>> = (0..4usize)
-                .map(|r| (0..n).map(|i| (i as f32 * 0.03 * (r + 1) as f32).cos()).collect())
+                .map(|r| {
+                    (0..n)
+                        .map(|i| (i as f32 * 0.03 * (r + 1) as f32).cos())
+                        .collect()
+                })
                 .collect();
             let got = dot4_f32(&a, &w[0], &w[1], &w[2], &w[3]);
             for r in 0..4 {
-                let e: f64 = a.iter().zip(&w[r]).map(|(&x, &y)| x as f64 * y as f64).sum();
+                let e: f64 = a
+                    .iter()
+                    .zip(&w[r])
+                    .map(|(&x, &y)| x as f64 * y as f64)
+                    .sum();
                 assert!((got[r] as f64 - e).abs() < 1e-3, "n={n} r={r}");
             }
         }
@@ -526,14 +565,26 @@ mod tests {
 
     #[test]
     fn fc1_matches_scalar_patterns() {
-        for n_chunks in [0usize, 1, 3, 7, 8, 9, 13, 16, 17, 64, 100, 511, 512, 513, 600] {
+        for n_chunks in [
+            0usize, 1, 3, 7, 8, 9, 13, 16, 17, 64, 100, 511, 512, 513, 600,
+        ] {
             let w2 = n_chunks * 4;
-            let h1: Vec<i8> = (0..32 * w2).map(|i| (((i * 13) % 255) as i32 - 127) as i8).collect();
+            let h1: Vec<i8> = (0..32 * w2)
+                .map(|i| (((i * 13) % 255) as i32 - 127) as i8)
+                .collect();
             let h1_t = transpose_h1(&h1, w2);
-            let bias: Vec<i32> = (0..32usize).map(|i| ((i * 7919) % 20001) as i32 - 10000).collect();
+            let bias: Vec<i32> = (0..32usize)
+                .map(|i| ((i * 7919) % 20001) as i32 - 10000)
+                .collect();
             for step in [0usize, 1, 2, 3, 5, 17] {
                 let act: Vec<u8> = (0..w2)
-                    .map(|i| if step != 0 && i % step == 0 { ((i * 19 + 7) % 127 + 1) as u8 } else { 0 })
+                    .map(|i| {
+                        if step != 0 && i % step == 0 {
+                            ((i * 19 + 7) % 127 + 1) as u8
+                        } else {
+                            0
+                        }
+                    })
                     .collect();
                 let (mut got, mut want) = ([0u8; 32], [0u8; 32]);
                 fc1_v9_screlu(&act, &h1_t, &bias, &mut got);
@@ -571,7 +622,9 @@ mod tests {
     #[test]
     fn activations_match_scalar() {
         for len in [0usize, 7, 31, 32, 33, 64, 99, 768] {
-            let src: Vec<i16> = (0..len).map(|i| ((i as i32 * 37) % 600 - 300) as i16).collect();
+            let src: Vec<i16> = (0..len)
+                .map(|i| ((i as i32 * 37) % 600 - 300) as i16)
+                .collect();
             let (mut v9, mut c127) = (vec![0u8; len], vec![0u8; len]);
             v9_activate_i16(&src, &mut v9);
             clamp_u8_127_i16(&src, &mut c127);
@@ -600,7 +653,11 @@ mod tests {
     fn accumulator_ops() {
         let mut acc = vec![100i16; 73];
         let r: Vec<Vec<i16>> = (0..4i16)
-            .map(|k| (0..73i16).map(|i| i.wrapping_mul(2 * k + 1) - 30 * (k + 1)).collect())
+            .map(|k| {
+                (0..73i16)
+                    .map(|i| i.wrapping_mul(2 * k + 1) - 30 * (k + 1))
+                    .collect()
+            })
             .collect();
         let mut want = acc.clone();
         add4_i16(&mut acc, &r[0], &r[1], &r[2], &r[3]);
@@ -609,9 +666,15 @@ mod tests {
         sub_i16(&mut acc, &r[1]);
         for i in 0..73 {
             want[i] = want[i]
-                .wrapping_add(r[0][i]).wrapping_add(r[1][i]).wrapping_add(r[2][i]).wrapping_add(r[3][i])
-                .wrapping_add(r[2][i]).wrapping_sub(r[0][i]).wrapping_sub(r[1][i])
-                .wrapping_add(r[0][i]).wrapping_sub(r[3][i])
+                .wrapping_add(r[0][i])
+                .wrapping_add(r[1][i])
+                .wrapping_add(r[2][i])
+                .wrapping_add(r[3][i])
+                .wrapping_add(r[2][i])
+                .wrapping_sub(r[0][i])
+                .wrapping_sub(r[1][i])
+                .wrapping_add(r[0][i])
+                .wrapping_sub(r[3][i])
                 .wrapping_sub(r[1][i]);
         }
         assert_eq!(acc, want);

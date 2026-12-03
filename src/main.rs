@@ -257,13 +257,7 @@ fn option_parts(cmd: &str) -> Option<(String, String)> {
     Some((name.trim().to_ascii_lowercase(), value.trim().to_string()))
 }
 
-fn parse_go(
-    cmd: &str,
-    board: &Board,
-    overhead: u64,
-    chess960: bool,
-    threads: usize,
-) -> Limits {
+fn parse_go(cmd: &str, board: &Board, overhead: u64, chess960: bool, threads: usize) -> Limits {
     let mut l = Limits::default();
     l.chess960 = chess960;
     l.threads = threads;
@@ -395,7 +389,13 @@ fn perft_command(board: &Board, depth: u8, chess960: bool) {
     say(format!("Nodes searched: {total}"));
 }
 
-fn bench_command(model: &Model, tt: &mut Table, state: &mut SearchState, depth: u8, threads: usize) {
+fn bench_command(
+    model: &Model,
+    tt: &mut Table,
+    state: &mut SearchState,
+    depth: u8,
+    threads: usize,
+) {
     const BENCH_FENS: [&str; 8] = [
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -415,9 +415,7 @@ fn bench_command(model: &Model, tt: &mut Table, state: &mut SearchState, depth: 
         lim.depth = Some(depth);
         lim.threads = threads;
         lim.silent = true;
-        if let Some((_, nodes)) =
-            search::think(model, tt, state, &board, &[], lim, &stop)
-        {
+        if let Some((_, nodes)) = search::think(model, tt, state, &board, &[], lim, &stop) {
             total_nodes += nodes;
         }
     }
@@ -628,7 +626,15 @@ fn run() {
             }
             let mut limits = parse_go(cmd, &board, overhead, chess960, threads);
             limits.selective = selective;
-            let _ = search::think(&model, &mut tt, &mut search_state, &board, &hashes, limits, &stop);
+            let _ = search::think(
+                &model,
+                &mut tt,
+                &mut search_state,
+                &board,
+                &hashes,
+                limits,
+                &stop,
+            );
         } else if cmd == "stop" || cmd == "ponderhit" {
             // Handled via atomic flag
         } else if cmd == "d" {
@@ -677,9 +683,11 @@ mod tests {
     }
     #[test]
     fn uci_castling_and_ep() {
-        let (b, h) =
-            parse_position("position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1", false)
-                .unwrap();
+        let (b, h) = parse_position(
+            "position startpos moves e2e4 e7e5 g1f3 b8c6 f1c4 g8f6 e1g1",
+            false,
+        )
+        .unwrap();
         assert_eq!(h.len(), 8);
         assert_eq!(b.side_to_move(), Color::Black);
         assert!(parse_position("position startpos moves e2e5", false).is_err());
@@ -698,7 +706,13 @@ mod tests {
     #[test]
     fn clock_go_limits() {
         let b = Board::default();
-        let l = parse_go("go wtime 5000 btime 5000 winc 2000 binc 2000", &b, 100, false, 1);
+        let l = parse_go(
+            "go wtime 5000 btime 5000 winc 2000 binc 2000",
+            &b,
+            100,
+            false,
+            1,
+        );
         assert!(l.soft_ms.unwrap() <= l.hard_ms.unwrap());
         assert!(l.hard_ms.unwrap() < 2000);
     }

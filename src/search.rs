@@ -10,9 +10,9 @@ use cozy_chess::{
     Color, Move, Piece, Square,
 };
 use std::io::{self, Write};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::mem::MaybeUninit;
 
 const INF: i32 = 32000;
 const MATE: i32 = 31000;
@@ -93,7 +93,9 @@ impl Entry {
     }
     #[inline]
     fn cuts(self, s: i32, alpha: i32, beta: i32) -> bool {
-        self.flag == EXACT || (self.flag == LOWER && s >= beta) || (self.flag == UPPER && s <= alpha)
+        self.flag == EXACT
+            || (self.flag == LOWER && s >= beta)
+            || (self.flag == UPPER && s <= alpha)
     }
     #[inline]
     fn pack(self) -> (u64, u64) {
@@ -162,35 +164,41 @@ impl AtomicSlot {
     }
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+struct Bucket([AtomicSlot; 4]);
+
 pub struct Table {
-    entries: Vec<AtomicSlot>,
+    buckets: Vec<Bucket>,
     age: u8,
 }
 impl Table {
     pub fn new(mb: usize) -> Self {
-        let wanted = ((mb.max(1) * 1024 * 1024) / std::mem::size_of::<AtomicSlot>()).max(4);
-        let count = 1usize << (usize::BITS - 1 - wanted.leading_zeros());
-        let mut entries = Vec::with_capacity(count);
-        entries.resize_with(count, AtomicSlot::default);
-        Self { entries, age: 0 }
+        let bytes = mb.max(1).saturating_mul(1024 * 1024);
+        let count = (bytes / std::mem::size_of::<Bucket>()).max(1);
+        let mut buckets = Vec::with_capacity(count);
+        buckets.resize_with(count, Bucket::default);
+        Self { buckets, age: 0 }
     }
     pub fn clear(&mut self) {
-        for s in &mut self.entries {
-            *s.key_xor.get_mut() = 0;
-            *s.data.get_mut() = 0;
+        for b in &mut self.buckets {
+            for s in &mut b.0 {
+                *s.key_xor.get_mut() = 0;
+                *s.data.get_mut() = 0;
+            }
         }
         self.age = self.age.wrapping_add(1);
     }
     #[inline]
-    fn slot(&self, key: u64) -> usize {
-        ((key as usize) & ((self.entries.len() / 4) - 1)) * 4
+    fn bucket_idx(&self, key: u64) -> usize {
+        ((u128::from(key) * self.buckets.len() as u128) >> 64) as usize
     }
     #[inline]
     pub fn prefetch(&self, key: u64) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
             use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
-            let ptr = self.entries.as_ptr().add(self.slot(key)).cast::<i8>();
+            let ptr = self.buckets.as_ptr().add(self.bucket_idx(key)).cast::<i8>();
             _mm_prefetch(ptr, _MM_HINT_T0);
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -198,10 +206,10 @@ impl Table {
     }
     #[inline]
     fn probe(&self, key: u64) -> Option<Entry> {
-        let base = self.slot(key);
+        let slots = &self.buckets[self.bucket_idx(key)].0;
         let want_tag = key & !0xFFu64;
-        for i in base..base + 4 {
-            let (kx, d) = self.entries[i].load();
+        for slot in slots {
+            let (kx, d) = slot.load();
             if ((d >> 56) & 3) != 0 && ((kx ^ d) & !0xFFu64) == want_tag {
                 return Some(Entry::unpack(kx, d));
             }
@@ -221,17 +229,17 @@ impl Table {
         ply: usize,
         tt_pv: bool,
     ) {
-        let base = self.slot(key);
+        let slots = &self.buckets[self.bucket_idx(key)].0;
         let want_tag = key & !0xFFu64;
         let clock_b = Entry::clock_bucket(clock);
-        let mut victim = base;
+        let mut victim = 0usize;
         let mut quality = i32::MAX;
         let mut old_matched = false;
         let mut old_best = 0u16;
         let mut old_tt_pv = false;
 
-        for i in base..base + 4 {
-            let (kx, d) = self.entries[i].load();
+        for (i, slot) in slots.iter().enumerate() {
+            let (kx, d) = slot.load();
             let e = Entry::unpack(kx, d);
             if e.flag == 0 {
                 victim = i;
@@ -261,7 +269,7 @@ impl Table {
                         }
                         updated.tt_pv |= tt_pv;
                         let (nkx, nd) = updated.pack();
-                        self.entries[i].store(nkx, nd);
+                        slot.store(nkx, nd);
                     }
                     return;
                 }
@@ -281,7 +289,7 @@ impl Table {
             }
         }
         if depth == 0 && !old_matched {
-            let (kx, d) = self.entries[victim].load();
+            let (kx, d) = slots[victim].load();
             let old = Entry::unpack(kx, d);
             if old.flag != 0 && old.age == self.age && old.depth > 0 {
                 return;
@@ -314,23 +322,23 @@ impl Table {
             tt_pv: tt_pv || old_tt_pv,
         };
         let (kx, d) = entry.pack();
-        self.entries[victim].store(kx, d);
+        slots[victim].store(kx, d);
     }
     fn next_search(&mut self) {
         self.age = self.age.wrapping_add(1);
     }
     fn hashfull(&self) -> usize {
-        let n = self.entries.len().min(1000);
-        self.entries[..n]
+        let n = self.buckets.len().min(1000);
+        let filled = self.buckets[..n]
             .iter()
+            .flat_map(|b| b.0.iter())
             .filter(|s| {
                 let (kx, d) = s.load();
                 let e = Entry::unpack(kx, d);
                 e.flag != 0 && e.age == self.age
             })
-            .count()
-            * 1000
-            / n
+            .count();
+        filled * 1000 / (n * 4)
     }
 }
 
@@ -426,7 +434,11 @@ impl Default for Limits {
 
 pub fn clock_budget(remaining: u64, inc: u64, overhead: u64, moves: u64) -> (u64, u64) {
     let available = remaining.saturating_sub(overhead).max(1);
-    let horizon = if moves == 0 { 30.0 } else { (moves as f64).max(1.0) };
+    let horizon = if moves == 0 {
+        30.0
+    } else {
+        (moves as f64).max(1.0)
+    };
     let a = available as f64;
     let increment = inc as f64;
     let opt_base = a / horizon + 0.80 * increment;
@@ -660,9 +672,7 @@ impl<const N: usize> MoveBuf<N> {
     #[inline]
     fn items_mut(&mut self) -> &mut [Scored] {
         // Safety: `data[..len]` is initialized via `.write(...)` whenever `len` increases.
-        unsafe {
-            std::slice::from_raw_parts_mut(self.data.as_mut_ptr().cast::<Scored>(), self.len)
-        }
+        unsafe { std::slice::from_raw_parts_mut(self.data.as_mut_ptr().cast::<Scored>(), self.len) }
     }
     fn pick(&mut self, i: usize) -> Scored {
         let items = self.items_mut();
@@ -771,8 +781,8 @@ impl<'a> Worker<'a> {
         let p_c = self.history.pawn_corr[stm * CORR_SIZE + pawn_hash(b)] as i32;
         let w_c =
             self.history.nonpawn_corr[stm * 2 * CORR_SIZE + nonpawn_hash(b, Color::White)] as i32;
-        let b_c = self.history.nonpawn_corr[(stm * 2 + 1) * CORR_SIZE + nonpawn_hash(b, Color::Black)]
-            as i32;
+        let b_c = self.history.nonpawn_corr
+            [(stm * 2 + 1) * CORR_SIZE + nonpawn_hash(b, Color::Black)] as i32;
         (raw + (p_c + w_c + b_c) / 768).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
     }
     #[inline]
@@ -980,7 +990,8 @@ impl<'a> Worker<'a> {
             if self.selective
                 && !pv
                 && static_eval + 1150 < alpha
-                && (b.colored_pieces(b.side_to_move(), Piece::Pawn).0 & rank7_mask(b.side_to_move()))
+                && (b.colored_pieces(b.side_to_move(), Piece::Pawn).0
+                    & rank7_mask(b.side_to_move()))
                     == 0
             {
                 return Ok(static_eval);
@@ -1506,7 +1517,9 @@ impl<'a> Worker<'a> {
             };
             if !check
                 && bm.is_none_or(|m| capture(b, m).is_none() && m.promotion.is_none())
-                && (flag == EXACT || (flag == LOWER && best > static_eval) || (flag == UPPER && best < static_eval))
+                && (flag == EXACT
+                    || (flag == LOWER && best > static_eval)
+                    || (flag == UPPER && best < static_eval))
             {
                 self.update_correction(b, raw_eval, best, depth);
             }
@@ -1867,14 +1880,44 @@ pub fn think(
                 let tn_ref = &total_nodes;
                 handles.push(s.spawn(move || {
                     run_worker(
-                        tid, model, tt_ref, h, b, reps_c, root_rep, lim_ref, stop, ls_ref, None,
-                        tn_ref, fallback, legal_count, ply_in_game, prev_game_score, now,
+                        tid,
+                        model,
+                        tt_ref,
+                        h,
+                        b,
+                        reps_c,
+                        root_rep,
+                        lim_ref,
+                        stop,
+                        ls_ref,
+                        None,
+                        tn_ref,
+                        fallback,
+                        legal_count,
+                        ply_in_game,
+                        prev_game_score,
+                        now,
                     )
                 }));
             }
             let main_out = run_worker(
-                0, model, table, h0, b, reps, root_rep, &limits, stop, &local_stop, hard,
-                &total_nodes, fallback, legal_count, ply_in_game, prev_game_score, now,
+                0,
+                model,
+                table,
+                h0,
+                b,
+                reps,
+                root_rep,
+                &limits,
+                stop,
+                &local_stop,
+                hard,
+                &total_nodes,
+                fallback,
+                legal_count,
+                ply_in_game,
+                prev_game_score,
+                now,
             );
             let mut all = Vec::with_capacity(threads);
             all.push(main_out);
@@ -1975,6 +2018,8 @@ mod tests {
     #[test]
     fn tt_entry_size_and_protection() {
         assert_eq!(std::mem::size_of::<AtomicSlot>(), 16);
+        assert_eq!(std::mem::size_of::<Bucket>(), 64);
+        assert_eq!(std::mem::align_of::<Bucket>(), 64);
         let b: Board = "4k3/P7/8/8/8/8/8/4K3 w - - 0 1".parse().unwrap();
         let promo = cozy_chess::util::parse_uci_move(&b, "a7a8q").unwrap();
         let tt = Table::new(1);
@@ -2072,7 +2117,15 @@ mod tests {
         for selective in [true, false] {
             let stale: Board = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1".parse().unwrap();
             let mut hist = History::new();
-            let mut w = test_worker(&model, &tt, &mut hist, &stop, &local_stop, &stale, selective);
+            let mut w = test_worker(
+                &model,
+                &tt,
+                &mut hist,
+                &stop,
+                &local_stop,
+                &stale,
+                selective,
+            );
             assert_eq!(w.qsearch(&stale, 0, -10000, -9999).unwrap(), 0);
             assert_eq!(w.search(&stale, 4, 0, -INF, INF, true, None).unwrap(), 0);
             let mate: Board = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1".parse().unwrap();
