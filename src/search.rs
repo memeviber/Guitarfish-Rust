@@ -3,7 +3,7 @@
 //! Correction History, Threat-Aware History, Double/Negative Extensions, and bmFrac Timeman.
 use crate::eval_stack::{EvalStack, MAX_PLY};
 use crate::model::Model;
-use crate::see::{capture, see, tactical, value};
+use crate::see::{capture, see_ge, tactical, value};
 use cozy_chess::util::display_uci_move;
 use cozy_chess::{
     get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, Board,
@@ -24,7 +24,9 @@ const MAX_MOVES: usize = 256;
 const HISTORY_LIMIT: i32 = 16384;
 const CORR_SIZE: usize = 16384;
 const CORR_MAX: i32 = 16384;
-const UNKNOWN_SEE: i16 = i16::MIN;
+const SEE_UNKNOWN: i8 = 0;
+const SEE_GOOD: i8 = 1;
+const SEE_BAD: i8 = -1;
 const EMPTY: Move = Move {
     from: Square::A1,
     to: Square::A1,
@@ -601,15 +603,10 @@ fn gravity(old: i16, bonus: i32) -> i16 {
         as i16
 }
 
-#[inline]
-fn see_i16(b: &Board, m: Move) -> i16 {
-    see(b, m).clamp(i16::MIN as i32 + 1, i16::MAX as i32) as i16
-}
-
 #[derive(Clone, Copy)]
 struct Scored {
     mv: u16,
-    exchange: i16,
+    exchange: i8,
     score: i32,
 }
 impl Scored {
@@ -655,7 +652,7 @@ impl<const N: usize> MoveBuf<N> {
                 assert!(list.len < N, "legal move buffer overflow");
                 list.data[list.len].write(Scored {
                     mv: Entry::encode_move(Some(mv)),
-                    exchange: UNKNOWN_SEE,
+                    exchange: SEE_UNKNOWN,
                     score: 0,
                 });
                 list.len += 1;
@@ -866,8 +863,12 @@ impl<'a> Worker<'a> {
                     v.score += self.history.cap[piece_to(b, m) * 6 + c as usize] as i32;
                 }
                 if !defer {
-                    v.exchange = see_i16(b, m);
-                    v.score += if v.exchange >= 0 { 1_000_000 } else { -100_000 };
+                    v.exchange = if see_ge(b, m, 0) { SEE_GOOD } else { SEE_BAD };
+                    v.score += if v.exchange == SEE_GOOD {
+                        1_000_000
+                    } else {
+                        -100_000
+                    };
                 }
             } else if self.killers[ply][0] == Some(m) {
                 v.score = 900_000;
@@ -888,8 +889,12 @@ impl<'a> Worker<'a> {
         for v in &mut list.items_mut()[1..] {
             let m = v.move_val();
             if tactical(b, m) {
-                v.exchange = see_i16(b, m);
-                v.score += if v.exchange >= 0 { 1_000_000 } else { -100_000 };
+                v.exchange = if see_ge(b, m, 0) { SEE_GOOD } else { SEE_BAD };
+                v.score += if v.exchange == SEE_GOOD {
+                    1_000_000
+                } else {
+                    -100_000
+                };
             }
         }
     }
@@ -1022,12 +1027,15 @@ impl<'a> Worker<'a> {
             child.play_unchecked(m);
             let gives_check = !child.checkers().is_empty();
             if self.selective && !check {
-                let exchange = if v.exchange == UNKNOWN_SEE {
-                    see(b, m)
+                let thr = if gives_check { -100 } else { 0 };
+                let ok = if v.exchange == SEE_GOOD {
+                    true
+                } else if v.exchange == SEE_BAD && thr == 0 {
+                    false
                 } else {
-                    v.exchange as i32
+                    see_ge(b, m, thr)
                 };
-                if exchange < (if gives_check { -100 } else { 0 }) {
+                if !ok {
                     continue;
                 }
                 if !gives_check
@@ -1234,12 +1242,15 @@ impl<'a> Worker<'a> {
                     }
                     let v = caps.pick(i);
                     let m = v.move_val();
-                    let ex = if v.exchange == UNKNOWN_SEE {
-                        see(b, m)
+                    let thr = (pb - static_eval).max(0);
+                    let ok = if v.exchange == SEE_BAD {
+                        false
+                    } else if v.exchange == SEE_GOOD && thr == 0 {
+                        true
                     } else {
-                        v.exchange as i32
+                        see_ge(b, m, thr)
                     };
-                    if ex < (pb - static_eval).max(0) {
+                    if !ok {
                         continue;
                     }
                     let mut child = b.clone();
@@ -1376,18 +1387,12 @@ impl<'a> Worker<'a> {
                     }
                 }
                 if depth <= 7 {
-                    let ex = if v.exchange == UNKNOWN_SEE {
-                        see(b, m)
+                    let thr = if quiet {
+                        -20 * depth * depth
                     } else {
-                        v.exchange as i32
+                        -90 * depth
                     };
-                    if ex
-                        < (if quiet {
-                            -20 * depth * depth
-                        } else {
-                            -90 * depth
-                        })
-                    {
+                    if v.exchange != SEE_GOOD && !see_ge(b, m, thr) {
                         continue;
                     }
                 }
@@ -1414,7 +1419,7 @@ impl<'a> Worker<'a> {
             if self.selective
                 && depth >= 3
                 && searched >= 1 + (pv as usize)
-                && (quiet || (!pv && v.exchange != UNKNOWN_SEE && v.exchange < 0))
+                && (quiet || (!pv && v.exchange == SEE_BAD))
                 && !check
                 && !gives_check
                 && extension <= 0
@@ -2061,7 +2066,7 @@ mod tests {
         let mut l = MoveList::new(&b, false);
         for (i, item) in l.items_mut().iter_mut().enumerate() {
             item.score = i as i32;
-            item.exchange = i as i16;
+            item.exchange = i as i8;
         }
         let v = l.pick(0);
         assert_eq!(v.score, 19);
