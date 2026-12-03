@@ -778,14 +778,18 @@ impl<'a> Worker<'a> {
         let p_c = self.history.pawn_corr[stm * CORR_SIZE + pawn_hash(b)] as i32;
         let w_c =
             self.history.nonpawn_corr[stm * 2 * CORR_SIZE + nonpawn_hash(b, Color::White)] as i32;
-        let b_c = self.history.nonpawn_corr
-            [(stm * 2 + 1) * CORR_SIZE + nonpawn_hash(b, Color::Black)] as i32;
-        (raw + (p_c + w_c + b_c) / 768).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
+        let b_c = self.history.nonpawn_corr[(stm * 2 + 1) * CORR_SIZE + nonpawn_hash(b, Color::Black)]
+            as i32;
+        let e = raw + (p_c + w_c + b_c) / 768;
+        let scale = (200 - b.halfmove_clock() as i32).max(0);
+        (e * scale / 200).clamp(-MATE_THRESHOLD + 1, MATE_THRESHOLD - 1)
     }
     #[inline]
     fn update_correction(&mut self, b: &Board, raw_eval: i32, best_score: i32, depth: i32) {
         let stm = usize::from(b.side_to_move() == Color::Black);
-        let target = ((best_score - raw_eval) * 256).clamp(-CORR_MAX, CORR_MAX);
+        let scale = (200 - b.halfmove_clock() as i32).max(1);
+        let unscaled_best = best_score * 200 / scale;
+        let target = ((unscaled_best - raw_eval) * 256).clamp(-CORR_MAX, CORR_MAX);
         let weight = (depth + 1).min(16);
         let ph = pawn_hash(b);
         let wh = nonpawn_hash(b, Color::White);
@@ -981,8 +985,22 @@ impl<'a> Worker<'a> {
         } else {
             self.correct_eval(b, raw_eval)
         };
+        let mut eval = static_eval;
+        if !check && !pv {
+            if let Some(e) = probe {
+                let ts = e.value(ply);
+                if e.clock_ok(clock)
+                    && ts.abs() < MATE_THRESHOLD
+                    && (e.flag == EXACT
+                        || (e.flag == LOWER && ts > eval)
+                        || (e.flag == UPPER && ts < eval))
+                {
+                    eval = ts;
+                }
+            }
+        }
         let orig = alpha;
-        let mut best = static_eval;
+        let mut best = eval;
         let mut bm = None;
         if !check {
             if best >= beta {
@@ -994,12 +1012,12 @@ impl<'a> Worker<'a> {
             }
             if self.selective
                 && !pv
-                && static_eval + 1150 < alpha
+                && eval + 1150 < alpha
                 && (b.colored_pieces(b.side_to_move(), Piece::Pawn).0
                     & rank7_mask(b.side_to_move()))
                     == 0
             {
-                return Ok(static_eval);
+                return Ok(eval);
             }
             alpha = alpha.max(best);
         }
@@ -1040,7 +1058,7 @@ impl<'a> Worker<'a> {
                 }
                 if !gives_check
                     && m.promotion.is_none()
-                    && static_eval + capture(b, m).map(value).unwrap_or(0) + 170 < alpha
+                    && eval + capture(b, m).map(value).unwrap_or(0) + 170 < alpha
                 {
                     continue;
                 }
@@ -1151,6 +1169,19 @@ impl<'a> Worker<'a> {
         self.frames[ply].eval = if check { None } else { Some(static_eval) };
         let improving =
             ply >= 2 && !check && self.frames[ply - 2].eval.is_some_and(|v| static_eval > v);
+        let mut eval = static_eval;
+        if !check {
+            if let Some(e) = probe {
+                if e.clock_ok(clock)
+                    && tscore.abs() < MATE_THRESHOLD
+                    && (e.flag == EXACT
+                        || (e.flag == LOWER && tscore > eval)
+                        || (e.flag == UPPER && tscore < eval))
+                {
+                    eval = tscore;
+                }
+            }
+        }
 
         if self.selective
             && !root
@@ -1160,22 +1191,22 @@ impl<'a> Worker<'a> {
             && beta.abs() < MATE_THRESHOLD
         {
             let rfp_margin = 75 * depth + 5 * depth * depth - 25 * (improving as i32);
-            if depth <= 7 && static_eval - rfp_margin >= beta {
+            if depth <= 7 && eval - rfp_margin >= beta {
                 return Ok(if has_legal(b) {
-                    (static_eval + beta).div_euclid(2)
+                    (eval + beta).div_euclid(2)
                 } else {
                     self.draw_score(ply)
                 });
             }
-            if depth <= 3 && static_eval + 180 + 120 * depth < alpha {
+            if depth <= 3 && eval + 180 + 120 * depth < alpha {
                 let razor = self.qsearch(b, ply, alpha, beta)?;
                 if razor <= alpha {
                     return Ok(razor);
                 }
                 self.pvlen[ply] = ply;
             }
-            if allow_null && depth >= 3 && static_eval >= beta && nonpawn(b) >= 500 && clock < 80 {
-                let r = 3 + depth / 3 + ((static_eval - beta) / 200).clamp(0, 3);
+            if allow_null && depth >= 3 && eval >= beta && nonpawn(b) >= 500 && clock < 80 {
+                let r = 3 + depth / 3 + ((eval - beta) / 200).clamp(0, 3);
                 let nmp_skip = probe.is_some_and(|e| {
                     e.clock_ok(clock)
                         && e.depth as i32 >= depth - r
@@ -1242,7 +1273,7 @@ impl<'a> Worker<'a> {
                     }
                     let v = caps.pick(i);
                     let m = v.move_val();
-                    let thr = (pb - static_eval).max(0);
+                    let thr = (pb - eval).max(0);
                     let ok = if v.exchange == SEE_BAD {
                         false
                     } else if v.exchange == SEE_GOOD && thr == 0 {
@@ -1379,7 +1410,7 @@ impl<'a> Worker<'a> {
                     if depth <= 7 && quiet_count > (3 + depth * depth) / (2 - (improving as i32)) {
                         continue;
                     }
-                    if depth <= 6 && static_eval + 100 * depth + 80 <= alpha {
+                    if depth <= 6 && eval + 100 * depth + 80 <= alpha {
                         continue;
                     }
                     if depth <= 4 && hist < -2000 * depth {
@@ -1521,6 +1552,7 @@ impl<'a> Worker<'a> {
                 UPPER
             };
             if !check
+                && best.abs() < MATE_THRESHOLD
                 && bm.is_none_or(|m| capture(b, m).is_none() && m.promotion.is_none())
                 && (flag == EXACT
                     || (flag == LOWER && best > static_eval)
