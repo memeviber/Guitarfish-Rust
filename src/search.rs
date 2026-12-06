@@ -1341,6 +1341,8 @@ impl<'a> Worker<'a> {
         let mut quiet_count = 0i32;
         let mut tried = [MaybeUninit::<Move>::uninit(); MAX_MOVES];
         let mut tried_len = 0usize;
+        let mut tried_caps = [MaybeUninit::<(Move, Piece)>::uninit(); MAX_MOVES];
+        let mut tried_caps_len = 0usize;
 
         for i in 0..moves.len {
             if i == 1 && defer {
@@ -1468,10 +1470,6 @@ impl<'a> Worker<'a> {
             }
             let s = -r?;
             searched += 1;
-            if quiet {
-                tried[tried_len].write(m);
-                tried_len += 1;
-            }
             if s > best {
                 best = s;
                 bm = Some(m);
@@ -1482,6 +1480,12 @@ impl<'a> Worker<'a> {
                 if alpha >= beta {
                     if excluded.is_none() {
                         let bonus = (24 * depth * depth + 40 * depth).min(1600);
+                        for slot in &tried_caps[..tried_caps_len] {
+                            // Safety: `tried_caps[..tried_caps_len]` is initialized before `tried_caps_len` advances.
+                            let (other, c) = unsafe { slot.assume_init() };
+                            let idx = piece_to(b, other) * 6 + c as usize;
+                            self.history.cap[idx] = gravity(self.history.cap[idx], -bonus);
+                        }
                         if quiet {
                             if self.killers[ply][0] != Some(m) {
                                 self.killers[ply][1] = self.killers[ply][0];
@@ -1491,7 +1495,7 @@ impl<'a> Worker<'a> {
                             if let Some(p) = self.frames[ply].previous {
                                 self.history.counter[p] = Some(m);
                             }
-                            for slot in &tried[..tried_len - 1] {
+                            for slot in &tried[..tried_len] {
                                 // Safety: `tried[..tried_len]` is initialized before `tried_len` advances.
                                 let other = unsafe { slot.assume_init() };
                                 self.update_quiet(b, other, ply, -bonus, threatened);
@@ -1503,6 +1507,13 @@ impl<'a> Worker<'a> {
                     }
                     break;
                 }
+            }
+            if quiet {
+                tried[tried_len].write(m);
+                tried_len += 1;
+            } else if let Some(c) = cap {
+                tried_caps[tried_caps_len].write((m, c));
+                tried_caps_len += 1;
             }
         }
         if searched == 0 {
