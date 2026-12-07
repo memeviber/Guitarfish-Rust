@@ -4,7 +4,8 @@
 
 ### Search
 
-- Search strength increased by 42 Elo compared with the previous codebase version.
+- **MovePicker** (`4bb32b71b6828af5abd1a18ae07dc343efcec4e1`): lazy move ordering searches the TT move, good captures/promotions, quiets, then losing captures.
+  - **Benchmark:** 810 games — 306 wins, 221 losses, 283 draws; 447.5 points (55.25%). Elo: +36.59 +/-17.38; nElo: +50.80 +/-23.93; LOS 100.00%; draw ratio 40.00%; pairs ratio 1.67; LLR 3.00 (102.0%); pentanomial [20, 71, 162, 108, 44]; WL/DD ratio 2.12.
 
 ### NNUE Fine-tuning (Dev)
 
