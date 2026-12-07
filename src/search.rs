@@ -1939,26 +1939,40 @@ fn run_worker(
             }
         }
         let started = Instant::now();
-        let mut delta = if d >= 5 && limits.selective { 22 } else { INF };
+        let mut delta = if d >= 5 && limits.selective && previous.abs() < MATE_THRESHOLD {
+            (16 + (previous * previous) / 16384).min(INF)
+        } else {
+            INF
+        };
         let mut alpha = (previous - delta).max(-INF);
         let mut beta = (previous + delta).min(INF);
+        let mut search_depth = d as i32;
+        let mut fail_high = 0i32;
         let nodes_start = w.nodes;
         w.root_node_len = 0;
 
         let score = loop {
-            let v = match w.search(b, d as i32, 0, alpha, beta, true, None) {
+            let v = match w.search(b, search_depth, 0, alpha, beta, true, None) {
                 Ok(v) => v,
                 Err(()) => break 'depths,
             };
             if v <= alpha && alpha > -INF {
                 beta = (alpha + beta) / 2;
                 alpha = (alpha - delta).max(-INF);
+                fail_high = 0;
+                search_depth = d as i32;
             } else if v >= beta && beta < INF {
                 beta = (beta + delta).min(INF);
+                if v < MATE_THRESHOLD && fail_high < 3 {
+                    fail_high += 1;
+                    search_depth = (d as i32 - fail_high).max(1);
+                } else {
+                    search_depth = d as i32;
+                }
             } else {
                 break v;
             }
-            delta = (delta * 2).min(INF);
+            delta = (delta + delta / 2).min(INF);
         };
         let iter_drop = if d >= 5 { previous - score } else { 0 };
         let game_drop = if d >= 5 {
