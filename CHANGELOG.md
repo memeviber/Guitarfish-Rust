@@ -4,7 +4,8 @@
 
 ### Search
 
-- **Incremental NNUE synchronization:** store per-ply hashes and feature contexts, and pass move/null transition hints to avoid board clones and full piece-bitboard scans for ordinary moves. Special moves and context changes keep the Finny-cache fallback. Deadline polling now runs every 1,024 nodes.
+- **Incremental NNUE synchronization** (`0930a64fb7e1e61b05b0db0cc718d8c4a0fef5fd`): replace per-ply board clones with hash and feature-context tracking. For simple NNUE models, move/null transition hints let ordinary moves update only affected features instead of rescanning piece bitboards; special moves and context changes fall back to the Finny cache. Deadline polling now runs every 1,024 nodes instead of every 128.
+  - **Dev vs Base benchmark:** 2,062 games; 686 wins, 536 losses, 840 draws; 1,106/2,062 points (53.64%). Estimated advantage: **+25 Elo**.
   - **Local performance check:** `bench 16`, one thread; node counts matched the `d0fc11f` baseline: V9 — 8,008,648 nodes, 283,381 → 285,727 NPS; SF12 — 5,720,411 nodes, 305,724 → 312,847 NPS.
 
 - **Aspiration windows and fail-high handling** (`d0fc11f24ec098567ae665c7f0cdc65c5188080d`): use a score-dependent delta for selective searches and retry fail-high searches at a progressively reduced depth, up to three times.
