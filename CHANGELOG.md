@@ -4,6 +4,12 @@
 
 ### Search
 
+- **Incremental NNUE synchronization:** store per-ply hashes and feature contexts, and pass move/null transition hints to avoid board clones and full piece-bitboard scans for ordinary moves. Special moves and context changes keep the Finny-cache fallback. Deadline polling now runs every 1,024 nodes.
+  - **Local performance check:** `bench 16`, one thread; node counts matched the `d0fc11f` baseline: V9 — 8,008,648 nodes, 283,381 → 285,727 NPS; SF12 — 5,720,411 nodes, 305,724 → 312,847 NPS.
+
+- **Aspiration windows and fail-high handling** (`d0fc11f24ec098567ae665c7f0cdc65c5188080d`): use a score-dependent delta for selective searches and retry fail-high searches at a progressively reduced depth, up to three times.
+  - **Benchmark:** 4,356 games — 1,457 wins, 1,216 losses, 1,683 draws; 2,298.5 points (52.77%). Elo: +19.24 +/-6.88; nElo: +28.94 +/-10.32; LOS 100.00%; draw ratio 42.75%; pairs ratio 1.32; pentanomial [83, 454, 931, 559, 151]; WL/DD ratio 1.78; LLR 2.96 (100.4%) (-2.94, 2.94) [0.00, 3.00].
+
 - **MovePicker** (`4bb32b71b6828af5abd1a18ae07dc343efcec4e1`): lazy move ordering searches the TT move, good captures/promotions, quiets, then losing captures.
   - **Benchmark:** 810 games — 306 wins, 221 losses, 283 draws; 447.5 points (55.25%). Elo: +36.59 +/-17.38; nElo: +50.80 +/-23.93; LOS 100.00%; draw ratio 40.00%; pairs ratio 1.67; LLR 3.00 (102.0%); pentanomial [20, 71, 162, 108, 44]; WL/DD ratio 2.12.
 

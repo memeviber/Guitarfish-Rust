@@ -974,7 +974,7 @@ impl<'a> Worker<'a> {
         if self.stop.load(Ordering::Relaxed)
             || self.local_stop.load(Ordering::Relaxed)
             || self.max_nodes.is_some_and(|n| self.nodes >= n)
-            || ((self.nodes & 127) == 0 && self.deadline.is_some_and(|t| Instant::now() >= t))
+            || ((self.nodes & 1023) == 0 && self.deadline.is_some_and(|t| Instant::now() >= t))
         {
             return Err(());
         }
@@ -1145,6 +1145,7 @@ impl<'a> Worker<'a> {
     }
     #[inline]
     fn prepare_child(&mut self, b: &Board, m: Move, ply: usize, extensions: u8, cut_node: bool) {
+        self.stack.note_move(ply + 1, b, m);
         self.frames[ply + 1] = Node {
             previous: Some(piece_to(b, m)),
             extensions,
@@ -1434,6 +1435,7 @@ impl<'a> Worker<'a> {
                     if let Some(nb) = b.null_move() {
                         self.tt.prefetch(nb.hash());
                         self.stack.sync(b, ply, self.model);
+                        self.stack.note_null(ply + 1, b.hash());
                         self.frames[ply + 1] = Node {
                             previous: None,
                             extensions: ext,

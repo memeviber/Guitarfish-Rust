@@ -4,7 +4,7 @@ use crate::model::{Kind, Model};
 use crate::simd::{
     add4_i16, add_f32, add_i16, init_i16, sub2_add_i16, sub_add_i16, sub_f32, sub_i16,
 };
-use cozy_chess::{Board, Color, Piece};
+use cozy_chess::{Board, Color, Move, Piece};
 
 pub const MAX_PLY: usize = 128;
 
@@ -82,16 +82,39 @@ fn apply_simple_delta(acc: &mut [i16], adds: &[usize], subs: &[usize], model: &M
 
 pub struct Frame {
     pub feats: [Vec<u16>; 2],
-    board: Option<Board>,
+    hash: u64,
+    valid: bool,
+    ctx: [(usize, usize); 2],
+    hint: Option<Transition>,
     pub float: Vec<f32>,
     pub integer: Vec<i16>,
 }
+
+#[derive(Clone, Copy)]
+enum Transition {
+    Null {
+        parent_hash: u64,
+    },
+    Move {
+        parent_hash: u64,
+        stm: usize,
+        moved_ty: usize,
+        add_ty: usize,
+        from: usize,
+        to: usize,
+        cap_ty: Option<usize>,
+    },
+}
+
 impl Frame {
     fn new(width: usize, kind: Kind) -> Self {
         let uses_int = matches!(kind, Kind::Sf12 | Kind::V9);
         Self {
             feats: [Vec::with_capacity(256), Vec::with_capacity(256)],
-            board: None,
+            hash: 0,
+            valid: false,
+            ctx: [(usize::MAX, 0); 2],
+            hint: None,
             float: if uses_int {
                 Vec::new()
             } else {
@@ -127,20 +150,61 @@ impl EvalStack {
         ];
         Self { frames, finny }
     }
+    #[inline]
+    pub fn note_move(&mut self, child_ply: usize, parent: &Board, m: Move) {
+        if child_ply >= MAX_PLY {
+            return;
+        }
+        let stm_color = parent.side_to_move();
+        if parent.color_on(m.to) == Some(stm_color) {
+            self.frames[child_ply].hint = None;
+            return;
+        }
+        let moved = parent
+            .piece_on(m.from)
+            .expect("move must have a source piece");
+        if moved == Piece::Pawn && m.from.file() != m.to.file() && parent.piece_on(m.to).is_none() {
+            self.frames[child_ply].hint = None;
+            return;
+        }
+        if moved == Piece::King
+            && m.from.rank() == m.to.rank()
+            && (m.from.file() as i32 - m.to.file() as i32).abs() > 1
+        {
+            self.frames[child_ply].hint = None;
+            return;
+        }
+        let add_ty = m.promotion.unwrap_or(moved) as usize;
+        let cap_ty = parent.piece_on(m.to).map(|p| p as usize);
+        self.frames[child_ply].hint = Some(Transition::Move {
+            parent_hash: parent.hash(),
+            stm: usize::from(stm_color == Color::Black),
+            moved_ty: moved as usize,
+            add_ty,
+            from: m.from as usize,
+            to: m.to as usize,
+            cap_ty,
+        });
+    }
+    #[inline]
+    pub fn note_null(&mut self, child_ply: usize, parent_hash: u64) {
+        if child_ply < MAX_PLY {
+            self.frames[child_ply].hint = Some(Transition::Null { parent_hash });
+        }
+    }
     pub fn sync(&mut self, board: &Board, ply: usize, model: &Model) {
         assert!(ply < MAX_PLY);
-        if self.frames[ply]
-            .board
-            .as_ref()
-            .is_some_and(|b| b.hash() == board.hash())
-        {
+        if self.frames[ply].valid && self.frames[ply].hash == board.hash() {
+            self.frames[ply].hint = None;
             return;
         }
         if model.kind() != Kind::V64 {
             self.sync_simple(board, ply, model);
             return;
         }
-        self.frames[ply].board = Some(board.clone());
+        self.frames[ply].hash = board.hash();
+        self.frames[ply].valid = true;
+        self.frames[ply].hint = None;
         features::extract(board, model.kind(), &mut self.frames[ply].feats);
         let width = model.width();
         if ply == 0 {
@@ -183,45 +247,62 @@ impl EvalStack {
         let kind = model.kind();
         let (previous, rest) = self.frames.split_at_mut(ply);
         let current = &mut rest[0];
-        let parent = previous.last().filter(|f| f.board.is_some());
+        let parent = previous.last().filter(|f| f.valid);
+        let hint = current.hint;
         let types = if kind == Kind::Sf12 { 5 } else { 6 };
         for view in 0..2 {
             let context = features::simple_context(board, kind, view);
-            let parent_board = parent
-                .and_then(|p| p.board.as_ref())
-                .filter(|b| features::simple_context(b, kind, view) == context);
+            current.ctx[view] = context;
             let acc = &mut current.integer[view * width..(view + 1) * width];
-            let mut adds = [0usize; 64];
-            let mut subs = [0usize; 64];
-            let mut n_add = 0usize;
-            let mut n_sub = 0usize;
+            let transition = hint.filter(|tr| {
+                let parent_hash = match tr {
+                    Transition::Null { parent_hash } | Transition::Move { parent_hash, .. } => {
+                        parent_hash
+                    }
+                };
+                parent.is_some_and(|p| p.hash == *parent_hash)
+            });
 
-            if let Some(p) = parent.filter(|_| parent_board.is_some()) {
+            if let (Some(p), Some(tr)) = (parent.filter(|p| p.ctx[view] == context), transition) {
                 acc.copy_from_slice(&p.integer[view * width..(view + 1) * width]);
-                let pb = parent_board.unwrap();
-                for (c, &color) in COLORS.iter().enumerate() {
-                    for (ty, &piece) in PIECES.iter().take(types).enumerate() {
-                        let new = board.colored_pieces(color, piece).0;
-                        let old = pb.colored_pieces(color, piece).0;
-                        let mut rem = old & !new;
-                        while rem != 0 {
-                            let sq = rem.trailing_zeros() as usize;
-                            rem &= rem - 1;
-                            subs[n_sub] = features::simple_index(kind, view, context, c, ty, sq);
+                if let Transition::Move {
+                    stm,
+                    moved_ty,
+                    add_ty,
+                    from,
+                    to,
+                    cap_ty,
+                    ..
+                } = tr
+                {
+                    let mut adds = [0usize; 1];
+                    let mut subs = [0usize; 2];
+                    let mut n_add = 0usize;
+                    let mut n_sub = 0usize;
+                    if moved_ty < types {
+                        subs[n_sub] =
+                            features::simple_index(kind, view, context, stm, moved_ty, from);
+                        n_sub += 1;
+                    }
+                    if add_ty < types {
+                        adds[n_add] = features::simple_index(kind, view, context, stm, add_ty, to);
+                        n_add += 1;
+                    }
+                    if let Some(cty) = cap_ty {
+                        if cty < types {
+                            subs[n_sub] =
+                                features::simple_index(kind, view, context, stm ^ 1, cty, to);
                             n_sub += 1;
                         }
-                        let mut ins = new & !old;
-                        while ins != 0 {
-                            let sq = ins.trailing_zeros() as usize;
-                            ins &= ins - 1;
-                            adds[n_add] = features::simple_index(kind, view, context, c, ty, sq);
-                            n_add += 1;
-                        }
                     }
+                    apply_simple_delta(acc, &adds[..n_add], &subs[..n_sub], model);
                 }
-                apply_simple_delta(acc, &adds[..n_add], &subs[..n_sub], model);
             } else {
                 let entry = &mut self.finny[view][finny_slot(kind, context)];
+                let mut adds = [0usize; 64];
+                let mut subs = [0usize; 64];
+                let mut n_add = 0usize;
+                let mut n_sub = 0usize;
                 for (c, &color) in COLORS.iter().enumerate() {
                     for (ty, &piece) in PIECES.iter().take(types).enumerate() {
                         let new = board.colored_pieces(color, piece).0;
@@ -247,7 +328,9 @@ impl EvalStack {
                 acc.copy_from_slice(&entry.acc);
             }
         }
-        current.board = Some(board.clone());
+        current.hash = board.hash();
+        current.valid = true;
+        current.hint = None;
     }
     #[inline]
     pub fn eval(&self, board: &Board, ply: usize, model: &Model) -> i32 {
@@ -347,6 +430,7 @@ mod tests {
         for (i, text) in moves.iter().enumerate() {
             let m = cozy_chess::util::parse_uci_move(&b, text).unwrap();
             assert!(b.is_legal(m));
+            stack.note_move(i + 1, &b, m);
             b.play_unchecked(m);
             stack.sync(&b, i + 1, model);
             let mut fresh = EvalStack::new(model);
@@ -371,6 +455,7 @@ mod tests {
         }
         if let Some(nb) = b.null_move() {
             let ply = moves.len() + 1;
+            stack.note_null(ply, b.hash());
             stack.sync(&nb, ply, model);
             let mut fresh = EvalStack::new(model);
             fresh.sync(&nb, 0, model);
