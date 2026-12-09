@@ -4,6 +4,9 @@
 
 ### Search
 
+- **MovePicker quiet-move skipping** (`1e2862524aaf7844a932a7fc5f56a2ab2ef04c41`): add `skip_quiets` to bypass the remaining quiet moves when move-count or futility pruning makes them unlikely to improve the search.
+  - **Dev vs Base benchmark:** 856 games — 308 wins, 229 losses, 319 draws; 467.5 points (54.61%). Elo: +32.16 +/-15.58; nElo: +48.35 +/-23.27; pentanomial [17, 77, 172, 134, 28]; WL/DD ratio 2.19; LLR 2.98 (101.1%) (-2.94, 2.94) [0.00, 10.00].
+
 - **Incremental NNUE synchronization** (`0930a64fb7e1e61b05b0db0cc718d8c4a0fef5fd`): replace per-ply board clones with hash and feature-context tracking. For simple NNUE models, move/null transition hints let ordinary moves update only affected features instead of rescanning piece bitboards; special moves and context changes fall back to the Finny cache. Deadline polling now runs every 1,024 nodes instead of every 128.
   - **Dev vs Base benchmark:** 2,062 games; 686 wins, 536 losses, 840 draws; 1,106/2,062 points (53.64%). Estimated advantage: **+25 Elo**.
   - **Local performance check:** `bench 16`, one thread; node counts matched the `d0fc11f` baseline: V9 — 8,008,648 nodes, 283,381 → 285,727 NPS; SF12 — 5,720,411 nodes, 305,724 → 312,847 NPS.
