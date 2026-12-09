@@ -811,6 +811,13 @@ impl MovePicker {
             }
         }
     }
+
+    #[inline]
+    fn skip_quiets(&mut self) {
+        if self.stage == Stage::Quiets {
+            self.stage = Stage::BadNoisies;
+        }
+    }
 }
 
 impl<const N: usize> MoveBuf<N> {
@@ -1626,9 +1633,11 @@ impl<'a> Worker<'a> {
             {
                 if quiet && !pv {
                     if depth <= 7 && quiet_count > (3 + depth * depth) / (2 - (improving as i32)) {
+                        picker.skip_quiets();
                         continue;
                     }
                     if depth <= 6 && static_eval + 100 * depth + 80 <= alpha {
+                        picker.skip_quiets();
                         continue;
                     }
                     if depth <= 4 && hist < -2000 * depth {
