@@ -4,6 +4,9 @@
 
 ### Search
 
+- **Capture-history-aware SEE thresholding** (`b478928f7b562bda6b4f29eb70b1426cd59ca0fe`): adjust the SEE threshold for captures using capture history, clamped to -200..+200; non-captures retain a zero threshold. Also removes the standalone `tools/bench_native.py` benchmark helper.
+  - **Dev vs Base benchmark:** 1,990 games — 632 wins, 557 losses, 801 draws; 1,032.5 points (51.88%). Elo: +13.10 +/-10.19; nElo: +19.65 +/-15.26; LOS 99.42%; draw ratio 43.82%; pairs ratio 1.26; pentanomial [50, 197, 436, 252, 60]; WL/DD ratio 1.48; LLR 2.99 (101.4%) (-2.94, 2.94) [0.00, 15.00]. SPRT accepted H1; stopped before the 10,000-game maximum.
+
 - **MovePicker quiet-move skipping** (`1e2862524aaf7844a932a7fc5f56a2ab2ef04c41`): add `skip_quiets` to bypass the remaining quiet moves when move-count or futility pruning makes them unlikely to improve the search.
   - **Dev vs Base benchmark:** 856 games — 308 wins, 229 losses, 319 draws; 467.5 points (54.61%). Elo: +32.16 +/-15.58; nElo: +48.35 +/-23.27; pentanomial [17, 77, 172, 134, 28]; WL/DD ratio 2.19; LLR 2.98 (101.1%) (-2.94, 2.94) [0.00, 10.00].
 
