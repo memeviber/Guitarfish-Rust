@@ -729,7 +729,14 @@ impl MovePicker {
                         {
                             continue;
                         }
-                        if see_ge(b, m, 0) {
+                        let cap = capture(b, m);
+                        let thr = if let Some(c) = cap {
+                            let ch = history.cap[piece_to(b, m) * 6 + c as usize] as i32;
+                            (-ch / 32).clamp(-200, 200)
+                        } else {
+                            0
+                        };
+                        if see_ge(b, m, thr) {
                             v.exchange = SEE_GOOD;
                             v.score += 1_000_000;
                             return Some(v);
