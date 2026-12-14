@@ -969,6 +969,8 @@ struct Worker<'a> {
     selective: bool,
     chess960: bool,
     report_currmove: bool,
+    search_start: Instant,
+    current_depth: i32,
     tid: usize,
     root_moves: Option<Vec<Move>>,
     root_node_counts: [(Move, u64); MAX_MOVES],
@@ -1664,8 +1666,17 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
-            if root && self.tid == 0 && self.report_currmove {
-                println!("info currmove {}", format_move(b, m, self.chess960));
+            if root
+                && self.tid == 0
+                && self.report_currmove
+                && self.search_start.elapsed().as_millis() >= 3000
+            {
+                println!(
+                    "info depth {} currmove {} currmovenumber {}",
+                    self.current_depth,
+                    format_move(b, m, self.chess960),
+                    searched + 1
+                );
                 let _ = io::stdout().flush();
             }
             let extension = if singular_mv == Some(m) {
@@ -1895,6 +1906,8 @@ fn run_worker(
         selective: limits.selective,
         chess960: limits.chess960,
         report_currmove: !limits.silent,
+        search_start: now,
+        current_depth: 0,
         tid,
         root_moves: limits.root_moves.clone(),
         root_node_counts: [(EMPTY, 0); MAX_MOVES],
@@ -1930,6 +1943,7 @@ fn run_worker(
         if w.stopped() {
             break;
         }
+        w.current_depth = d as i32;
         if tid == 0 && d > 1 {
             let elapsed = now.elapsed().as_millis() as u64;
             if single_reply && elapsed >= 5 {
@@ -2399,6 +2413,8 @@ mod tests {
             selective,
             chess960: false,
             report_currmove: false,
+            search_start: Instant::now(),
+            current_depth: 0,
             tid: 0,
             root_moves: None,
             root_node_counts: [(EMPTY, 0); MAX_MOVES],
