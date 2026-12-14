@@ -947,7 +947,6 @@ impl<const N: usize> MoveBuf<N> {
 struct Node {
     previous: Option<usize>,
     extensions: u8,
-    reduction: u8,
     eval: Option<i32>,
     cut_node: bool,
 }
@@ -1166,7 +1165,6 @@ impl<'a> Worker<'a> {
         self.frames[ply + 1] = Node {
             previous: Some(piece_to(b, m)),
             extensions,
-            reduction: 0,
             eval: None,
             cut_node,
         };
@@ -1413,19 +1411,6 @@ impl<'a> Worker<'a> {
             self.correct_eval(b, raw_eval)
         };
         self.frames[ply].eval = if check { None } else { Some(static_eval) };
-        if self.selective
-            && !root
-            && !check
-            && excluded.is_none()
-            && allow_null
-            && self.frames[ply].reduction >= 3
-            && ply > 0
-            && self.frames[ply - 1]
-                .eval
-                .is_some_and(|prev_eval| prev_eval + static_eval < 0)
-        {
-            depth += 1;
-        }
         let improving =
             ply >= 2 && !check && self.frames[ply - 2].eval.is_some_and(|v| static_eval > v);
 
@@ -1470,7 +1455,6 @@ impl<'a> Worker<'a> {
                         self.frames[ply + 1] = Node {
                             previous: None,
                             extensions: ext,
-                            reduction: 0,
                             eval: None,
                             cut_node: !self.frames[ply].cut_node,
                         };
@@ -1728,7 +1712,6 @@ impl<'a> Worker<'a> {
             let r = if searched == 0 {
                 self.search(&child, d, ply + 1, -beta, -alpha, true, None)
             } else {
-                self.frames[ply + 1].reduction = reduction as u8;
                 self.search(
                     &child,
                     d - reduction,
@@ -1740,12 +1723,10 @@ impl<'a> Worker<'a> {
                 )
                 .and_then(|mut s| {
                     if reduction > 0 && -s > alpha {
-                        self.frames[ply + 1].reduction = 0;
                         self.frames[ply + 1].cut_node = !self.frames[ply].cut_node;
                         s = self.search(&child, d, ply + 1, -alpha - 1, -alpha, true, None)?;
                     }
                     if pv && -s > alpha && -s < beta {
-                        self.frames[ply + 1].reduction = 0;
                         self.frames[ply + 1].cut_node = false;
                         s = self.search(&child, d, ply + 1, -beta, -alpha, true, None)?;
                     }
