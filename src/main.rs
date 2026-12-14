@@ -1,6 +1,8 @@
 //! Guitarfish native Rust UCI executable.
+mod board;
 mod eval_stack;
 mod features;
+mod magics;
 mod model;
 mod search;
 mod see;
