@@ -19,7 +19,7 @@ use std::sync::{
 use std::thread;
 use std::time::Instant;
 
-const VERSION: &str = "0.4.0-rust";
+const VERSION: &str = "0.5.0-rust";
 
 fn say(text: impl AsRef<str>) {
     println!("{}", text.as_ref());
