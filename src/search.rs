@@ -947,6 +947,7 @@ impl<const N: usize> MoveBuf<N> {
 struct Node {
     previous: Option<usize>,
     extensions: u8,
+    reduction: u8,
     eval: Option<i32>,
     cut_node: bool,
 }
@@ -967,6 +968,8 @@ struct Worker<'a> {
     max_nodes: Option<u64>,
     seldepth: usize,
     selective: bool,
+    chess960: bool,
+    report_currmove: bool,
     tid: usize,
     root_moves: Option<Vec<Move>>,
     root_node_counts: [(Move, u64); MAX_MOVES],
@@ -1163,6 +1166,7 @@ impl<'a> Worker<'a> {
         self.frames[ply + 1] = Node {
             previous: Some(piece_to(b, m)),
             extensions,
+            reduction: 0,
             eval: None,
             cut_node,
         };
@@ -1409,6 +1413,19 @@ impl<'a> Worker<'a> {
             self.correct_eval(b, raw_eval)
         };
         self.frames[ply].eval = if check { None } else { Some(static_eval) };
+        if self.selective
+            && !root
+            && !check
+            && excluded.is_none()
+            && allow_null
+            && self.frames[ply].reduction >= 3
+            && ply > 0
+            && self.frames[ply - 1]
+                .eval
+                .is_some_and(|prev_eval| prev_eval + static_eval < 0)
+        {
+            depth += 1;
+        }
         let improving =
             ply >= 2 && !check && self.frames[ply - 2].eval.is_some_and(|v| static_eval > v);
 
@@ -1453,6 +1470,7 @@ impl<'a> Worker<'a> {
                         self.frames[ply + 1] = Node {
                             previous: None,
                             extensions: ext,
+                            reduction: 0,
                             eval: None,
                             cut_node: !self.frames[ply].cut_node,
                         };
@@ -1662,6 +1680,10 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
+            if root && self.tid == 0 && self.report_currmove {
+                println!("info currmove {}", format_move(b, m, self.chess960));
+                let _ = io::stdout().flush();
+            }
             let extension = if singular_mv == Some(m) {
                 singular_ext
             } else {
@@ -1706,6 +1728,7 @@ impl<'a> Worker<'a> {
             let r = if searched == 0 {
                 self.search(&child, d, ply + 1, -beta, -alpha, true, None)
             } else {
+                self.frames[ply + 1].reduction = reduction as u8;
                 self.search(
                     &child,
                     d - reduction,
@@ -1717,10 +1740,12 @@ impl<'a> Worker<'a> {
                 )
                 .and_then(|mut s| {
                     if reduction > 0 && -s > alpha {
+                        self.frames[ply + 1].reduction = 0;
                         self.frames[ply + 1].cut_node = !self.frames[ply].cut_node;
                         s = self.search(&child, d, ply + 1, -alpha - 1, -alpha, true, None)?;
                     }
                     if pv && -s > alpha && -s < beta {
+                        self.frames[ply + 1].reduction = 0;
                         self.frames[ply + 1].cut_node = false;
                         s = self.search(&child, d, ply + 1, -beta, -alpha, true, None)?;
                     }
@@ -1887,6 +1912,8 @@ fn run_worker(
         max_nodes: limits.nodes,
         seldepth: 0,
         selective: limits.selective,
+        chess960: limits.chess960,
+        report_currmove: !limits.silent,
         tid,
         root_moves: limits.root_moves.clone(),
         root_node_counts: [(EMPTY, 0); MAX_MOVES],
@@ -2389,6 +2416,8 @@ mod tests {
             max_nodes: None,
             seldepth: 0,
             selective,
+            chess960: false,
+            report_currmove: false,
             tid: 0,
             root_moves: None,
             root_node_counts: [(EMPTY, 0); MAX_MOVES],

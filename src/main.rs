@@ -508,7 +508,7 @@ fn run() {
                 "id name Guitarfish Rust {VERSION} [{}]",
                 model.name()
             ));
-            say("id author Guitarfish Project");
+            say("id author MemeViber");
             say("option name Hash type spin default 256 min 1 max 4096");
             say("option name Threads type spin default 1 min 1 max 256");
             say("option name Move Overhead type spin default 100 min 0 max 5000");
