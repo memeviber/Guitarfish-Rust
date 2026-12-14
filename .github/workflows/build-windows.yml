@@ -71,7 +71,7 @@ jobs:
           }
 
           New-Item -ItemType Directory -Force "$dist/source" | Out-Null
-          Copy-Item -Recurse src,tools,tests "$dist/source/"
+          Copy-Item -Recurse src,tools "$dist/source/"
           foreach ($src_doc in @('Cargo.toml', 'Cargo.lock', 'LICENSE', 'LICENSE-COZY-MIT', 'THIRD_PARTY_NOTICES.md')) {
               if (Test-Path $src_doc) {
                   Copy-Item $src_doc "$dist/source/"
