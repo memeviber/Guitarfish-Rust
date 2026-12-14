@@ -35,56 +35,22 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn variant_by_exe() -> &'static str {
-    let stem = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()))
-        .unwrap_or_default();
-    if stem.contains("sf12") || stem.contains("stock") {
-        "sf12"
-    } else if stem.contains("v64") {
-        "v64"
-    } else {
-        "v9"
-    }
-}
-
-fn file_for_variant(variant: &str) -> &'static str {
-    match variant.to_ascii_lowercase().as_str() {
-        "sf12" | "stock12" | "stockfish12" => "stockfish12.gfnet",
-        "v64" | "guitarfish_v64" => "guitarfish_v64.gfnet",
-        _ => "guitarfish_v9.gfnet",
-    }
-}
-
-fn scan_dir_for_gfnet(dir: &Path, keyword: &str) -> Option<PathBuf> {
+fn scan_dir_for_gfnet(dir: &Path) -> Option<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut fallback = None;
         for entry in entries.flatten() {
             let p = entry.path();
             if p.is_file()
                 && p.extension()
                     .is_some_and(|e| e.eq_ignore_ascii_case("gfnet"))
             {
-                let name = p
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase();
-                if !keyword.is_empty() && name.contains(&keyword.to_lowercase()) {
-                    return Some(p);
-                }
-                if fallback.is_none() {
-                    fallback = Some(p);
-                }
+                return Some(p);
             }
         }
-        return fallback;
     }
     None
 }
 
-fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
+fn resolve_model_path(path_str: &str) -> PathBuf {
     let trimmed = path_str.trim();
     if trimmed.is_empty()
         || trimmed.eq_ignore_ascii_case("default")
@@ -137,16 +103,7 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
     }
 
     for dir in &candidate_dirs {
-        if let Some(found) = scan_dir_for_gfnet(dir, variant) {
-            say(format!(
-                "info string Auto-discovered NNUE: {}",
-                found.display()
-            ));
-            return found;
-        }
-    }
-    for dir in &candidate_dirs {
-        if let Some(found) = scan_dir_for_gfnet(dir, "") {
+        if let Some(found) = scan_dir_for_gfnet(dir) {
             say(format!(
                 "info string Auto-discovered NNUE: {}",
                 found.display()
@@ -158,37 +115,24 @@ fn resolve_model_path(path_str: &str, variant: &str) -> PathBuf {
     PathBuf::from("embedded")
 }
 
-fn default_model(variant: &str) -> PathBuf {
-    if variant.eq_ignore_ascii_case("v9")
-        || variant.eq_ignore_ascii_case("v9-evo")
-        || variant.eq_ignore_ascii_case("guitarfish_v9")
-    {
-        return PathBuf::from("embedded");
-    }
-    let expected = file_for_variant(variant);
-    resolve_model_path(expected, variant)
-}
-
-fn parse_args() -> (String, Option<String>) {
-    let mut variant = variant_by_exe().to_string();
+fn parse_args() -> Option<String> {
     let mut eval_file = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => {
-                if let Some(value) = args.next() {
-                    variant = value;
-                }
+                eprintln!("--model is no longer supported; V9 is the only available model. Use --eval PATH.gfnet.");
+                std::process::exit(2);
             }
             "--eval" | "--network" => eval_file = args.next(),
             "--help" | "-h" => {
-                eprintln!("Guitarfish native UCI {VERSION}\n  --model sf12|v64|v9\n  --eval PATH.gfnet\nUse engine.exe beside models/ directory. UCI EvalFile can switch model.");
+                eprintln!("Guitarfish native UCI {VERSION}\n  --eval PATH.gfnet\nV9 is the only supported model. UCI EvalFile can load another V9 network.");
                 std::process::exit(0);
             }
             _ => eprintln!("Unknown argument: {arg}"),
         }
     }
-    (variant, eval_file)
+    eval_file
 }
 
 #[inline]
@@ -441,10 +385,10 @@ fn main() {
 
 fn run() {
     search::initialize();
-    let (mut variant, eval_arg) = parse_args();
+    let eval_arg = parse_args();
     let initial = match eval_arg.as_deref() {
-        Some(arg) => resolve_model_path(arg, &variant),
-        None => default_model(&variant),
+        Some(arg) => resolve_model_path(arg),
+        None => PathBuf::from("embedded"),
     };
 
     let mut eval_file = if initial == Path::new("embedded") {
@@ -522,10 +466,6 @@ fn run() {
                 "option name EvalFile type string default {}",
                 eval_file
             ));
-            say(format!(
-                "option name EvalModel type combo default {} var v64 var sf12 var v9",
-                variant
-            ));
             say("uciok");
         } else if cmd == "isready" {
             say("readyok");
@@ -572,17 +512,15 @@ fn run() {
                             say("info string Ponder not supported; option remains false");
                         }
                     }
-                    "evalmodel" | "evalfile" => {
-                        let path = if name == "evalmodel" {
-                            default_model(&value)
-                        } else if value.trim().is_empty()
+                    "evalfile" => {
+                        let path = if value.trim().is_empty()
                             || value.eq_ignore_ascii_case("default")
                             || value.eq_ignore_ascii_case("embedded")
                             || value == "<empty>"
                         {
                             PathBuf::from("embedded")
                         } else {
-                            resolve_model_path(&value, &variant)
+                            resolve_model_path(&value)
                         };
                         match Model::load(&path) {
                             Ok(next) => {
@@ -594,9 +532,6 @@ fn run() {
                                 };
                                 tt.clear();
                                 search_state.clear();
-                                if name == "evalmodel" {
-                                    variant = value.clone();
-                                }
                                 say(format!(
                                     "info string Loaded {} ({})",
                                     model.name(),

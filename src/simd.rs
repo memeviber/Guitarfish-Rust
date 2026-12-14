@@ -38,54 +38,6 @@ mod avx {
         )
     }
 
-    #[inline(always)]
-    unsafe fn fma(a: __m256, b: __m256, c: __m256) -> __m256 {
-        #[cfg(target_feature = "fma")]
-        {
-            _mm256_fmadd_ps(a, b, c)
-        }
-        #[cfg(not(target_feature = "fma"))]
-        {
-            _mm256_add_ps(_mm256_mul_ps(a, b), c)
-        }
-    }
-
-    #[inline]
-    pub unsafe fn dot4_f32(a: &[f32], w: [&[f32]; 4]) -> [f32; 4] {
-        let n = w.iter().fold(a.len(), |m, s| m.min(s.len()));
-        let (ap, p) = (a.as_ptr(), w.map(|s| s.as_ptr()));
-        // acc[0..4]: elements i..i+8, acc[4..8]: elements i+8..i+16
-        let mut acc = [_mm256_setzero_ps(); 8];
-        let mut i = 0;
-        while i + 16 <= n {
-            let (x, y) = (_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(ap.add(i + 8)));
-            for j in 0..4 {
-                acc[j] = fma(x, _mm256_loadu_ps(p[j].add(i)), acc[j]);
-                acc[j + 4] = fma(y, _mm256_loadu_ps(p[j].add(i + 8)), acc[j + 4]);
-            }
-            i += 16;
-        }
-        if i + 8 <= n {
-            let x = _mm256_loadu_ps(ap.add(i));
-            for j in 0..4 {
-                acc[j] = fma(x, _mm256_loadu_ps(p[j].add(i)), acc[j]);
-            }
-            i += 8;
-        }
-        let s = |j: usize| _mm256_add_ps(acc[j], acc[j + 4]);
-        let t = _mm256_hadd_ps(_mm256_hadd_ps(s(0), s(1)), _mm256_hadd_ps(s(2), s(3)));
-        let r = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
-        let mut out = [0f32; 4];
-        _mm_storeu_ps(out.as_mut_ptr(), r);
-        for k in i..n {
-            let x = *ap.add(k);
-            for j in 0..4 {
-                out[j] += x * *p[j].add(k);
-            }
-        }
-        out
-    }
-
     #[inline]
     pub unsafe fn dot_u8_i8(a: &[u8], b: &[i8]) -> i32 {
         let n = a.len().min(b.len());
@@ -243,14 +195,6 @@ mod avx {
         _mm256_srli_epi16(_mm256_mullo_epi16(c, c), 9)
     }
 
-    #[inline(always)]
-    pub unsafe fn clamp127_v(v: __m256i) -> __m256i {
-        _mm256_min_epi16(
-            _mm256_max_epi16(v, _mm256_setzero_si256()),
-            _mm256_set1_epi16(127),
-        )
-    }
-
     /// Maps i16 -> u8 with `f` (vector) / `tail` (scalar remainder).
     #[inline(always)]
     pub unsafe fn i16_to_u8(
@@ -273,36 +217,9 @@ mod avx {
             *dp.add(k) = tail(*sp.add(k));
         }
     }
-
-    #[inline]
-    pub unsafe fn pool_clamp_mul(a: &[f32], b: &[f32], dst: &mut [f32]) {
-        let n = a.len().min(b.len()).min(dst.len());
-        let (ap, bp, dp) = (a.as_ptr(), b.as_ptr(), dst.as_mut_ptr());
-        let (zero, one) = (_mm256_setzero_ps(), _mm256_set1_ps(1.0));
-        let c = |p: *const f32| _mm256_min_ps(one, _mm256_max_ps(zero, _mm256_loadu_ps(p)));
-        let mut i = 0;
-        while i + 8 <= n {
-            _mm256_storeu_ps(dp.add(i), _mm256_mul_ps(c(ap.add(i)), c(bp.add(i))));
-            i += 8;
-        }
-        for k in i..n {
-            *dp.add(k) = (*ap.add(k)).clamp(0.0, 1.0) * (*bp.add(k)).clamp(0.0, 1.0);
-        }
-    }
 }
 
 // ---------------------------------------------------------------- dot products
-
-#[inline]
-pub fn dot4_f32(a: &[f32], w0: &[f32], w1: &[f32], w2: &[f32], w3: &[f32]) -> [f32; 4] {
-    for w in [w0, w1, w2, w3] {
-        debug_assert_eq!(a.len(), w.len());
-    }
-    avx2!(avx::dot4_f32(a, [w0, w1, w2, w3]), {
-        let d = |w: &[f32]| a.iter().zip(w).map(|(&x, &y)| x * y).sum::<f32>();
-        [d(w0), d(w1), d(w2), d(w3)]
-    })
-}
 
 /// Input activations are clipped to 0..127, so the i16 pair sums cannot
 /// saturate and the result is exact integer math.
@@ -385,41 +302,12 @@ fn act9(s: i16) -> u8 {
     ((x * x) >> 9) as u8
 }
 
-#[inline(always)]
-fn clamp127(s: i16) -> u8 {
-    (s as i32).clamp(0, 127) as u8
-}
-
 #[inline]
 pub fn v9_activate_i16(src: &[i16], dst: &mut [u8]) {
     debug_assert_eq!(src.len(), dst.len());
     avx2!(avx::i16_to_u8(src, dst, |v| avx::v9_act(v), act9), {
         for (d, &s) in dst.iter_mut().zip(src) {
             *d = act9(s);
-        }
-    })
-}
-
-#[inline]
-pub fn clamp_u8_127_i16(src: &[i16], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
-    avx2!(
-        avx::i16_to_u8(src, dst, |v| avx::clamp127_v(v), clamp127),
-        {
-            for (d, &s) in dst.iter_mut().zip(src) {
-                *d = clamp127(s);
-            }
-        }
-    )
-}
-
-#[inline]
-pub fn pool_clamp_mul(a: &[f32], b: &[f32], dst: &mut [f32]) {
-    debug_assert_eq!(a.len(), b.len());
-    debug_assert_eq!(a.len(), dst.len());
-    avx2!(avx::pool_clamp_mul(a, b, dst), {
-        for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
-            *d = x.clamp(0.0, 1.0) * y.clamp(0.0, 1.0);
         }
     })
 }
@@ -482,22 +370,6 @@ pub fn add4_i16(acc: &mut [i16], r0: &[i16], r1: &[i16], r2: &[i16], r3: &[i16])
     }
 }
 
-#[inline]
-pub fn add_f32(acc: &mut [f32], row: &[f32]) {
-    debug_assert_eq!(acc.len(), row.len());
-    for (a, &w) in acc.iter_mut().zip(row) {
-        *a += w;
-    }
-}
-
-#[inline]
-pub fn sub_f32(acc: &mut [f32], row: &[f32]) {
-    debug_assert_eq!(acc.len(), row.len());
-    for (a, &w) in acc.iter_mut().zip(row) {
-        *a -= w;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,29 +398,6 @@ mod tests {
         let (a, b) = (vec![127u8; 1000], vec![-128i8; 1000]);
         assert_eq!(dot_u8_i8(&a, &b), ref_dot(&a, &b));
         assert_eq!(dot4_u8_i8(&a, &b, &b, &b, &b), [ref_dot(&a, &b); 4]);
-    }
-
-    #[test]
-    fn float_dot4_tolerance() {
-        for n in [0usize, 1, 7, 8, 15, 16, 17, 31, 64, 100, 1027] {
-            let a: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07).sin()).collect();
-            let w: Vec<Vec<f32>> = (0..4usize)
-                .map(|r| {
-                    (0..n)
-                        .map(|i| (i as f32 * 0.03 * (r + 1) as f32).cos())
-                        .collect()
-                })
-                .collect();
-            let got = dot4_f32(&a, &w[0], &w[1], &w[2], &w[3]);
-            for r in 0..4 {
-                let e: f64 = a
-                    .iter()
-                    .zip(&w[r])
-                    .map(|(&x, &y)| x as f64 * y as f64)
-                    .sum();
-                assert!((got[r] as f64 - e).abs() < 1e-3, "n={n} r={r}");
-            }
-        }
     }
 
     fn transpose_h1(h1: &[i8], w2: usize) -> Vec<i8> {
@@ -625,26 +474,11 @@ mod tests {
             let src: Vec<i16> = (0..len)
                 .map(|i| ((i as i32 * 37) % 600 - 300) as i16)
                 .collect();
-            let (mut v9, mut c127) = (vec![0u8; len], vec![0u8; len]);
+            let mut v9 = vec![0u8; len];
             v9_activate_i16(&src, &mut v9);
-            clamp_u8_127_i16(&src, &mut c127);
             for (i, &s) in src.iter().enumerate() {
                 let x = (s as i32).clamp(0, 255) as u32;
                 assert_eq!(v9[i], ((x * x) >> 9) as u8);
-                assert_eq!(c127[i], (s as i32).clamp(0, 127) as u8);
-            }
-        }
-    }
-
-    #[test]
-    fn pool_clamp_mul_matches_scalar() {
-        for n in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 33, 100] {
-            let a: Vec<f32> = (0..n).map(|i| (i as f32 - 10.0) * 0.13).collect();
-            let b: Vec<f32> = (0..n).map(|i| (i as f32 * 0.21) - 1.5).collect();
-            let mut got = vec![0f32; n];
-            pool_clamp_mul(&a, &b, &mut got);
-            for i in 0..n {
-                assert_eq!(got[i], a[i].clamp(0.0, 1.0) * b[i].clamp(0.0, 1.0));
             }
         }
     }

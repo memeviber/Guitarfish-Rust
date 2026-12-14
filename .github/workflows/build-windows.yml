@@ -22,10 +22,13 @@ jobs:
       matrix:
         include:
           - name: portable
-            cpu: x86-64
+            rustflags: '-C target-cpu=x86-64 -C target-feature=+crt-static'
             features: ''
           - name: avx2
-            cpu: x86-64-v3
+            rustflags: '-C target-cpu=x86-64 -C target-feature=+avx2,+fma,+popcnt,+bmi1,+crt-static'
+            features: ''
+          - name: bmi2
+            rustflags: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static'
             features: pext
     steps:
       - uses: actions/checkout@v4
@@ -34,11 +37,11 @@ jobs:
       - name: Compile and test the actual target variant
         shell: pwsh
         env:
-          BUILD_CPU: ${{ matrix.cpu }}
+          BUILD_FLAGS: ${{ matrix.rustflags }}
           BUILD_FEATURES: ${{ matrix.features }}
           RUST_MIN_STACK: '33554432'
         run: |
-          $env:RUSTFLAGS = "-C target-cpu=$env:BUILD_CPU -C target-feature=+crt-static"
+          $env:RUSTFLAGS = $env:BUILD_FLAGS
           $extra = @()
           if ($env:BUILD_FEATURES) { $extra = @('--features', $env:BUILD_FEATURES) }
           cargo test --release @extra
@@ -53,23 +56,28 @@ jobs:
         run: |
           $dist = "release/Guitarfish-$env:BUILD_NAME"
           New-Item -ItemType Directory -Force $dist | Out-Null
-          
+
           Copy-Item target/release/guitarfish.exe "$dist/guitarfish.exe"
-          
+
           if (Test-Path models/guitarfish_v9.gfnet) {
               New-Item -ItemType Directory -Force "$dist/models" | Out-Null
               Copy-Item models/guitarfish_v9.gfnet "$dist/models/"
           }
-          
-          Copy-Item README.md "$dist/README.md"
-          Copy-Item LICENSE "$dist/LICENSE"
-          Copy-Item LICENSE-COZY-MIT "$dist/LICENSE-COZY-MIT"
-          Copy-Item THIRD_PARTY_NOTICES.md "$dist/THIRD_PARTY_NOTICES.md"
-          
+
+          foreach ($doc in @('README.md', 'LICENSE', 'LICENSE-COZY-MIT', 'THIRD_PARTY_NOTICES.md')) {
+              if (Test-Path $doc) {
+                  Copy-Item $doc "$dist/$doc"
+              }
+          }
+
           New-Item -ItemType Directory -Force "$dist/source" | Out-Null
           Copy-Item -Recurse src,tools,tests "$dist/source/"
-          Copy-Item Cargo.toml,Cargo.lock,LICENSE,LICENSE-COZY-MIT,THIRD_PARTY_NOTICES.md "$dist/source/"
-          
+          foreach ($src_doc in @('Cargo.toml', 'Cargo.lock', 'LICENSE', 'LICENSE-COZY-MIT', 'THIRD_PARTY_NOTICES.md')) {
+              if (Test-Path $src_doc) {
+                  Copy-Item $src_doc "$dist/source/"
+              }
+          }
+
           Compress-Archive -Path "$dist/*" -DestinationPath "Guitarfish-0.4.0-$env:BUILD_NAME-Windows-x64.zip" -Force
 
       - uses: actions/upload-artifact@v4

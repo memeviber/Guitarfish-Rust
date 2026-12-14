@@ -1,17 +1,8 @@
-# Third-party source and network notices
+# Third-party notices
 
-This distribution includes the **Stockfish 12 HalfKP NNUE weight file**,
-converted byte-for-byte into `models/stockfish12.gfnet`. It is based on the
-Stockfish 12 NNUE `nn-82215d0fd0df.nnue` with original SHA256:
+The project source and its V9 NNUE model are licensed under Apache License 2.0.
 
-`82215d0fd0df3cde17fc47ac024c5b5736823ec390200abdd705c44660c69ee4`
-
-Stockfish is published under GNU GPL version 3 (see `LICENSE`). Source:
-https://github.com/official-stockfish/Stockfish
-
-The native Rust port uses **cozy-chess 0.3.4** for bitboard move generation,
-castling/FEN representation and Zobrist hashes, licensed under **MIT**:
+The native engine uses **cozy-chess 0.3.4** for bitboard move generation,
+castling/FEN representation and Zobrist hashes. It is licensed under **MIT**:
 https://github.com/analog-hors/cozy-chess
 Copyright (c) 2021 analog-hors. See `LICENSE-COZY-MIT`.
-
-The Guitarfish V6.4 and V9-EVO model is the project author's own trained model.

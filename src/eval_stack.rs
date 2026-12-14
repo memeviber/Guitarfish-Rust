@@ -1,9 +1,7 @@
 //! Reusable per-ply feature lists and i16 accumulators with half-size Finny cache.
 use crate::features;
-use crate::model::{Kind, Model};
-use crate::simd::{
-    add4_i16, add_f32, add_i16, init_i16, sub2_add_i16, sub_add_i16, sub_f32, sub_i16,
-};
+use crate::model::Model;
+use crate::simd::{add4_i16, add_i16, sub2_add_i16, sub_add_i16, sub_i16};
 use cozy_chess::{Board, Color, Move, Piece};
 
 pub const MAX_PLY: usize = 128;
@@ -25,12 +23,7 @@ struct FinnyEntry {
 impl FinnyEntry {
     fn new(model: &Model) -> Self {
         let mut acc = vec![0i16; model.width()];
-        match model {
-            Model::Sf12 { ft_bias, .. } | Model::V9 { ft_bias, .. } => {
-                init_i16(&mut acc, ft_bias);
-            }
-            Model::V64 { .. } => unreachable!(),
-        }
+        model.initialize(&mut acc);
         Self {
             pieces: [[0u64; 6]; 2],
             acc,
@@ -39,12 +32,8 @@ impl FinnyEntry {
 }
 
 #[inline]
-fn finny_slot(kind: Kind, ctx: (usize, usize)) -> usize {
-    match kind {
-        Kind::Sf12 => ctx.0 / 641,
-        Kind::V9 => (ctx.0 / 768) * 2 + usize::from((ctx.1 & 7) != 0),
-        Kind::V64 => unreachable!(),
-    }
+fn finny_slot(ctx: (usize, usize)) -> usize {
+    (ctx.0 / 768) * 2 + usize::from((ctx.1 & 7) != 0)
 }
 
 #[inline]
@@ -81,12 +70,10 @@ fn apply_simple_delta(acc: &mut [i16], adds: &[usize], subs: &[usize], model: &M
 }
 
 pub struct Frame {
-    pub feats: [Vec<u16>; 2],
     hash: u64,
     valid: bool,
     ctx: [(usize, usize); 2],
     hint: Option<Transition>,
-    pub float: Vec<f32>,
     pub integer: Vec<i16>,
 }
 
@@ -107,24 +94,13 @@ enum Transition {
 }
 
 impl Frame {
-    fn new(width: usize, kind: Kind) -> Self {
-        let uses_int = matches!(kind, Kind::Sf12 | Kind::V9);
+    fn new(width: usize) -> Self {
         Self {
-            feats: [Vec::with_capacity(256), Vec::with_capacity(256)],
             hash: 0,
             valid: false,
             ctx: [(usize::MAX, 0); 2],
             hint: None,
-            float: if uses_int {
-                Vec::new()
-            } else {
-                vec![0.0; 2 * width]
-            },
-            integer: if uses_int {
-                vec![0; 2 * width]
-            } else {
-                Vec::new()
-            },
+            integer: vec![0; 2 * width],
         }
     }
 }
@@ -137,13 +113,9 @@ impl EvalStack {
     pub fn new(model: &Model) -> Self {
         let mut frames = Vec::with_capacity(MAX_PLY);
         for _ in 0..MAX_PLY {
-            frames.push(Frame::new(model.width(), model.kind()));
+            frames.push(Frame::new(model.width()));
         }
-        let slots = match model.kind() {
-            Kind::Sf12 => 64,
-            Kind::V9 => 32,
-            Kind::V64 => 0,
-        };
+        let slots = 32;
         let finny = [
             (0..slots).map(|_| FinnyEntry::new(model)).collect(),
             (0..slots).map(|_| FinnyEntry::new(model)).collect(),
@@ -198,60 +170,17 @@ impl EvalStack {
             self.frames[ply].hint = None;
             return;
         }
-        if model.kind() != Kind::V64 {
-            self.sync_simple(board, ply, model);
-            return;
-        }
-        self.frames[ply].hash = board.hash();
-        self.frames[ply].valid = true;
-        self.frames[ply].hint = None;
-        features::extract(board, model.kind(), &mut self.frames[ply].feats);
-        let width = model.width();
-        if ply == 0 {
-            let frame = &mut self.frames[0];
-            model.initialize(&mut frame.float, &mut frame.integer);
-            for view in 0..2 {
-                let acc = &mut frame.float[view * width..(view + 1) * width];
-                for &feat in &frame.feats[view] {
-                    add_f32(acc, model.row_f32(feat as usize));
-                }
-            }
-            return;
-        }
-        let (previous, rest) = self.frames.split_at_mut(ply);
-        let parent = &previous[ply - 1];
-        let current = &mut rest[0];
-        current.float.copy_from_slice(&parent.float);
-        for view in 0..2 {
-            let old = &parent.feats[view];
-            let new = &current.feats[view];
-            let a = &mut current.float[view * width..(view + 1) * width];
-            let mut oi = 0usize;
-            let mut ni = 0usize;
-            while oi < old.len() || ni < new.len() {
-                if ni == new.len() || (oi < old.len() && old[oi] < new[ni]) {
-                    sub_f32(a, model.row_f32(old[oi] as usize));
-                    oi += 1;
-                } else if oi == old.len() || new[ni] < old[oi] {
-                    add_f32(a, model.row_f32(new[ni] as usize));
-                    ni += 1;
-                } else {
-                    oi += 1;
-                    ni += 1;
-                }
-            }
-        }
+        self.sync_simple(board, ply, model);
     }
     fn sync_simple(&mut self, board: &Board, ply: usize, model: &Model) {
         let width = model.width();
-        let kind = model.kind();
         let (previous, rest) = self.frames.split_at_mut(ply);
         let current = &mut rest[0];
         let parent = previous.last().filter(|f| f.valid);
         let hint = current.hint;
-        let types = if kind == Kind::Sf12 { 5 } else { 6 };
+        let types = 6;
         for view in 0..2 {
-            let context = features::simple_context(board, kind, view);
+            let context = features::simple_context(board, view);
             current.ctx[view] = context;
             let acc = &mut current.integer[view * width..(view + 1) * width];
             let transition = hint.filter(|tr| {
@@ -280,25 +209,23 @@ impl EvalStack {
                     let mut n_add = 0usize;
                     let mut n_sub = 0usize;
                     if moved_ty < types {
-                        subs[n_sub] =
-                            features::simple_index(kind, view, context, stm, moved_ty, from);
+                        subs[n_sub] = features::simple_index(view, context, stm, moved_ty, from);
                         n_sub += 1;
                     }
                     if add_ty < types {
-                        adds[n_add] = features::simple_index(kind, view, context, stm, add_ty, to);
+                        adds[n_add] = features::simple_index(view, context, stm, add_ty, to);
                         n_add += 1;
                     }
                     if let Some(cty) = cap_ty {
                         if cty < types {
-                            subs[n_sub] =
-                                features::simple_index(kind, view, context, stm ^ 1, cty, to);
+                            subs[n_sub] = features::simple_index(view, context, stm ^ 1, cty, to);
                             n_sub += 1;
                         }
                     }
                     apply_simple_delta(acc, &adds[..n_add], &subs[..n_sub], model);
                 }
             } else {
-                let entry = &mut self.finny[view][finny_slot(kind, context)];
+                let entry = &mut self.finny[view][finny_slot(context)];
                 let mut adds = [0usize; 64];
                 let mut subs = [0usize; 64];
                 let mut n_add = 0usize;
@@ -312,14 +239,14 @@ impl EvalStack {
                         while rem != 0 {
                             let sq = rem.trailing_zeros() as usize;
                             rem &= rem - 1;
-                            subs[n_sub] = features::simple_index(kind, view, context, c, ty, sq);
+                            subs[n_sub] = features::simple_index(view, context, c, ty, sq);
                             n_sub += 1;
                         }
                         let mut ins = new & !old;
                         while ins != 0 {
                             let sq = ins.trailing_zeros() as usize;
                             ins &= ins - 1;
-                            adds[n_add] = features::simple_index(kind, view, context, c, ty, sq);
+                            adds[n_add] = features::simple_index(view, context, c, ty, sq);
                             n_add += 1;
                         }
                     }
@@ -336,65 +263,15 @@ impl EvalStack {
     pub fn eval(&self, board: &Board, ply: usize, model: &Model) -> i32 {
         let frame = &self.frames[ply];
         let stm = usize::from(board.side_to_move() == cozy_chess::Color::Black);
-        model.eval(
-            &frame.float,
-            &frame.integer,
-            stm,
-            board.occupied().len() as usize,
-        )
+        model.eval(&frame.integer, stm, board.occupied().len() as usize)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
-    fn network(file: &str) -> Model {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("models")
-            .join(file);
-        Model::load(&path).expect("Test network must be bundled")
-    }
-    #[test]
-    fn original_python_evaluation_goldens() {
-        let cases = [
-            (
-                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
-                -3,
-                36,
-            ),
-            (
-                "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2",
-                -14,
-                -19,
-            ),
-            (
-                "r3k2r/ppp1ppbp/2np1np1/q7/3PP3/2N1BN2/PPP1BPPP/R2Q1RK1 w kq - 2 10",
-                648,
-                499,
-            ),
-            ("8/6k1/8/4P3/3K4/8/8/8 b - - 0 1", -13, 0),
-            (
-                "r4rk1/1pp2ppp/p1npbn2/4p3/4P3/1PNPB1P1/PBP2P1P/R2Q1RK1 w - - 0 15",
-                1205,
-                676,
-            ),
-        ];
-        for (file, sf) in [("stockfish12.gfnet", true), ("guitarfish_v64.gfnet", false)] {
-            let model = network(file);
-            let mut stack = EvalStack::new(&model);
-            for (fen, expected_sf, expected_gm) in cases {
-                let board: Board = fen.parse().expect("Valid golden FEN");
-                stack.sync(&board, 0, &model);
-                let actual = stack.eval(&board, 0, &model);
-                let expected = if sf { expected_sf } else { expected_gm };
-                let tolerance = if sf { 0 } else { 3 };
-                assert!(
-                    (actual - expected).abs() <= tolerance,
-                    "{file}: FEN {fen}: expected {expected}, found {actual}"
-                );
-            }
-        }
+    fn embedded_v9() -> Model {
+        Model::load(std::path::Path::new("embedded")).expect("Embedded V9 model must load")
     }
     fn synthetic_v9() -> Model {
         let mut ft = vec![0i16; 12288 * 512];
@@ -437,17 +314,7 @@ mod tests {
             fresh.sync(&b, 0, model);
             let a = &stack.frames[i + 1];
             let r = &fresh.frames[0];
-            if matches!(model.kind(), Kind::Sf12 | Kind::V9) {
-                assert_eq!(a.integer, r.integer, "{text}");
-            } else {
-                assert!(
-                    a.float
-                        .iter()
-                        .zip(&r.float)
-                        .all(|(&x, &y)| (x - y).abs() < 0.002),
-                    "{text}"
-                );
-            }
+            assert_eq!(a.integer, r.integer, "{text}");
             assert!(
                 (stack.eval(&b, i + 1, model) - fresh.eval(&b, 0, model)).abs() <= 3,
                 "{text}"
@@ -463,12 +330,8 @@ mod tests {
         }
     }
     #[test]
-    fn all_backends_special_moves() {
-        for model in [
-            network("stockfish12.gfnet"),
-            network("guitarfish_v64.gfnet"),
-            synthetic_v9(),
-        ] {
+    fn v9_special_moves() {
+        for model in [embedded_v9(), synthetic_v9()] {
             check_line(
                 &model,
                 "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
@@ -489,7 +352,7 @@ mod tests {
     }
     #[test]
     fn finny_cache_cross_bucket_matches_fresh() {
-        for model in [network("stockfish12.gfnet"), synthetic_v9()] {
+        for model in [embedded_v9(), synthetic_v9()] {
             check_line(
                 &model,
                 "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1",
@@ -506,7 +369,7 @@ mod tests {
         let mut st = EvalStack::new(&model);
         st.sync(&b, 0, &model);
         let mut features = [Vec::new(), Vec::new()];
-        crate::features::extract(&b, Kind::V9, &mut features);
+        crate::features::extract(&b, &mut features);
         let Model::V9 {
             ft,
             ft_bias,
@@ -514,10 +377,7 @@ mod tests {
             out_bias,
             scale,
             ..
-        } = &model
-        else {
-            unreachable!()
-        };
+        } = &model;
         let act: Vec<i32> = features
             .iter()
             .map(|f| {
@@ -535,29 +395,5 @@ mod tests {
         let s_fixed = (scale * 1024.0).round() as i64;
         let expected = ((val as i64 * s_fixed) / (127 * 1024)) as i32;
         assert_eq!(st.eval(&b, 0, &model), expected);
-    }
-    #[test]
-    fn accumulator_increment_matches_refresh() {
-        let model = network("guitarfish_v64.gfnet");
-        let mut stack = EvalStack::new(&model);
-        let mut board = Board::default();
-        let moves = [
-            "e2e4", "c7c5", "g1f3", "d7d6", "d2d4", "c5d4", "f3d4", "g8f6", "b1c3", "a7a6",
-        ];
-        stack.sync(&board, 0, &model);
-        for (i, text) in moves.iter().enumerate() {
-            let m = cozy_chess::util::parse_uci_move(&board, text).unwrap();
-            assert!(board.is_legal(m));
-            board.play_unchecked(m);
-            stack.sync(&board, i + 1, &model);
-            let mut fresh = EvalStack::new(&model);
-            fresh.sync(&board, 0, &model);
-            let updated = stack.eval(&board, i + 1, &model);
-            let reconstructed = fresh.eval(&board, 0, &model);
-            assert!(
-                (updated - reconstructed).abs() <= 3,
-                "Incremental divergence after {text}: {updated} versus {reconstructed}"
-            );
-        }
     }
 }

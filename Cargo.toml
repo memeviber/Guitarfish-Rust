@@ -2,8 +2,8 @@
 name = "guitarfish-rust"
 version = "0.4.0"
 edition = "2021"
-license = "GPL-3.0-or-later"
-description = "Guitarfish native UCI chess engine with independent Rust search and three trained evaluation backends"
+license = "Apache-2.0"
+description = "Guitarfish native UCI chess engine with independent Rust search and V9 NNUE evaluation"
 
 [[bin]]
 name = "guitarfish"

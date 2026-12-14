@@ -2409,10 +2409,7 @@ mod tests {
         }
     }
     fn test_net() -> Model {
-        Model::load(
-            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("models/stockfish12.gfnet"),
-        )
-        .unwrap()
+        Model::load(std::path::Path::new("embedded")).unwrap()
     }
     #[test]
     fn search_terminal_and_mate() {

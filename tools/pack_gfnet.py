@@ -137,79 +137,12 @@ def pack_v9_int(src_path: str, out_path: str, scale_override=None):
     print(f"Packed V9-INT (L1={l1}) -> {out_path} ({len(data):,} bytes, Q_OUT={Q_OUT:.2f}, header_scale={header_scale:.4f})")
 
 
-def pack_v64(src_path: str, out_path: str, scale_override=None):
-    if src_path.endswith(".gm"):
-        t, meta = _load_gm_state(src_path)
-        ft, ft_bias = t["ft_weight"], t["ft_bias"]
-        h1_bias, h1 = t["fc1_bias"], t["fc1_weight"]
-        h2_bias, h2 = t["fc2_bias"], t["fc2_weight"]
-        out_bias, out = t["out_bias"].reshape(1), t["out_weight"].reshape(32)
-        scale = float(scale_override or meta.get("wdl_scale", 410.0))
-    else:
-        t, meta = _load_pth_state(src_path)
-        ft, ft_bias = t["ft.weight"], t["ft_bias"]
-        h1_bias, h1 = t["fc1.bias"], t["fc1.weight"]
-        h2_bias, h2 = t["fc2.bias"], t["fc2.weight"]
-        out_bias, out = t["out.bias"].reshape(1), t["out.weight"].reshape(32)
-        scale = float(scale_override or meta.get("scale", 410.0))
-
-    if ft.shape == (7105, 1024):
-        ft = np.vstack([ft, np.zeros((1, 1024), dtype=np.float32)])
-
-    assert ft_bias.shape == (1024,) and ft.shape == (7106, 1024)
-    assert h1_bias.shape == (64,) and h1.shape == (64, 1024)
-    assert h2_bias.shape == (32,) and h2.shape == (32, 128)
-    assert out_bias.shape == (1,) and out.shape == (32,)
-
-    header = b"GFNETV01" + struct.pack("<IIIf", 2, 7106, 1024, scale)
-    payload = b"".join([
-        _to_le_bytes(ft_bias, "<f4"),
-        _to_le_bytes(ft, "<f4"),
-        _to_le_bytes(h1_bias, "<f4"),
-        _to_le_bytes(h1, "<f4"),
-        _to_le_bytes(h2_bias, "<f4"),
-        _to_le_bytes(h2, "<f4"),
-        _to_le_bytes(out_bias, "<f4"),
-        _to_le_bytes(out, "<f4"),
-    ])
-    data = header + payload
-    assert len(data) == 29_389_336
-    with open(out_path, "wb") as f:
-        f.write(data)
-    print(f"Packed V64 -> {out_path} ({len(data):,} bytes, scale={scale})")
-
-
-def pack_sf12(nnue_path: str, out_path: str, scale: float = 208.0):
-    with open(nnue_path, "rb") as f:
-        raw = f.read()
-    ver, _, desc_len = struct.unpack_from("<III", raw, 0)
-    if ver != 0x7AF32F16:
-        raise ValueError(f"Not an SF12 HalfKP .nnue file (version=0x{ver:08X})")
-    pos = 12 + desc_len
-    ft_bytes = 512 + 41024 * 256 * 2
-    fc_bytes = 128 + 32 * 512 + 128 + 32 * 32 + 4 + 32
-    expected_total = pos + 4 + ft_bytes + 4 + fc_bytes
-    if len(raw) != expected_total:
-        raise ValueError(f"Unexpected .nnue size ({len(raw)} vs expected {expected_total})")
-    header = b"GFNETV01" + struct.pack("<IIIf", 1, 41024, 256, float(scale))
-    data = header + raw[pos + 4 : pos + 4 + ft_bytes] + raw[pos + 8 + ft_bytes :]
-    assert len(data) == 21_022_524
-    with open(out_path, "wb") as f:
-        f.write(data)
-    print(f"Packed SF12 -> {out_path} ({len(data):,} bytes, scale={scale})")
-
-
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="Convert and quantize NNUE weights to .gfnet (GFNETV01)")
-    p.add_argument("--kind", required=True, choices=["v9", "v64", "sf12"])
-    p.add_argument("--src", required=True, help="Source weights (.gm, .pth, or .nnue)")
+    p.add_argument("--kind", required=True, choices=["v9"])
+    p.add_argument("--src", required=True, help="Source weights (.gm or .pth)")
     p.add_argument("--out", required=True, help="Output .gfnet path")
     p.add_argument("--scale", type=float, default=None, help="Optional WDL scale override")
     args = p.parse_args()
 
-    if args.kind == "v9":
-        pack_v9_int(args.src, args.out, args.scale)
-    elif args.kind == "v64":
-        pack_v64(args.src, args.out, args.scale)
-    else:
-        pack_sf12(args.src, args.out, args.scale or 208.0)
+    pack_v9_int(args.src, args.out, args.scale)
