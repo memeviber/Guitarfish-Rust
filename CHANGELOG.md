@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### NNUE Retraining
+
+- **Retrained NNUE** (`6cfdfab00f6f6914b38d2c5ea596156e845aa654`): trained on 500M LC0 Test80 positions and 100M Lichess evaluation positions.
+- **Dev vs Base benchmark:** 1,064 games — 494 wins, 206 losses, 364 draws; 676 points (63.53%). Elo: +96.45 +/-15.64; nElo: +135.56 +/-20.88; LOS 100.00%; draw ratio 33.08%; pairs ratio 4.16; pentanomial [17, 52, 176, 200, 87]; WL/DD ratio 2.14; LLR 2.95 (100.3%) (-2.94, 2.94) [0.00, 3.00].
+
 ### Search
 
 - **Capture-history-aware SEE thresholding** (`b478928f7b562bda6b4f29eb70b1426cd59ca0fe`): adjust the SEE threshold for captures using capture history, clamped to -200..+200; non-captures retain a zero threshold. Also removes the standalone `tools/bench_native.py` benchmark helper.
