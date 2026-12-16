@@ -80,20 +80,34 @@ mod avx {
     pub unsafe fn dot4_u8_i8(a: &[u8], w: [&[i8]; 4]) -> [i32; 4] {
         let n = w.iter().fold(a.len(), |m, s| m.min(s.len()));
         let (ap, p) = (a.as_ptr(), w.map(|s| s.as_ptr()));
-        let mut acc = [_mm256_setzero_si256(); 4];
         let mut i = 0;
-        while i + 32 <= n {
-            let x = ld(ap.add(i));
-            for j in 0..4 {
-                acc[j] = dpbusd(acc[j], x, ld(p[j].add(i)));
+        let mut r = if n >= 32 {
+            let mut acc = [_mm256_setzero_si256(); 4];
+            while i + 32 <= n {
+                let x = ld(ap.add(i));
+                for j in 0..4 {
+                    acc[j] = dpbusd(acc[j], x, ld(p[j].add(i)));
+                }
+                i += 32;
             }
-            i += 32;
+            let t = _mm256_hadd_epi32(
+                _mm256_hadd_epi32(acc[0], acc[1]),
+                _mm256_hadd_epi32(acc[2], acc[3]),
+            );
+            _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1))
+        } else {
+            _mm_setzero_si128()
+        };
+        if i + 16 <= n {
+            let x = _mm_loadu_si128(ap.add(i).cast());
+            let one = _mm_set1_epi16(1);
+            let q0 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[0].add(i).cast())), one);
+            let q1 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[1].add(i).cast())), one);
+            let q2 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[2].add(i).cast())), one);
+            let q3 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[3].add(i).cast())), one);
+            r = _mm_add_epi32(r, _mm_hadd_epi32(_mm_hadd_epi32(q0, q1), _mm_hadd_epi32(q2, q3)));
+            i += 16;
         }
-        let t = _mm256_hadd_epi32(
-            _mm256_hadd_epi32(acc[0], acc[1]),
-            _mm256_hadd_epi32(acc[2], acc[3]),
-        );
-        let r = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
         let mut out = [0i32; 4];
         _mm_storeu_si128(out.as_mut_ptr().cast(), r);
         for k in i..n {
