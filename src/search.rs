@@ -6,8 +6,8 @@ use crate::model::Model;
 use crate::see::{capture, see_ge, tactical, value};
 use cozy_chess::util::display_uci_move;
 use cozy_chess::{
-    get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, Board,
-    Color, Move, Piece, Square,
+    get_bishop_moves, get_bishop_rays, get_king_moves, get_knight_moves, get_line_rays,
+    get_pawn_attacks, get_rook_moves, get_rook_rays, BitBoard, Board, Color, Move, Piece, Square,
 };
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
@@ -510,6 +510,77 @@ fn insufficient(b: &Board) -> bool {
     }
     knights.is_empty()
         && (bishops.0 & 0xaa55aa55aa55aa55 == 0 || bishops.0 & 0x55aa55aa55aa55aa == 0)
+}
+
+#[inline]
+fn has_sq(bb: BitBoard, sq: Square) -> bool {
+    !(bb & sq.bitboard()).is_empty()
+}
+
+#[inline]
+fn gives_check(b: &Board, m: Move) -> bool {
+    let stm = b.side_to_move();
+    let moved = b.piece_on(m.from).expect("legal move");
+
+    let is_castle = b.color_on(m.to) == Some(stm)
+        || (moved == Piece::King
+            && m.from.rank() == m.to.rank()
+            && (m.from.file() as i32 - m.to.file() as i32).abs() > 1);
+    let is_ep = moved == Piece::Pawn && m.from.file() != m.to.file() && b.piece_on(m.to).is_none();
+
+    if is_castle || is_ep {
+        let mut child = b.clone();
+        child.play_unchecked(m);
+        return !child.checkers().is_empty();
+    }
+
+    let opp = !stm;
+    let opp_king = b.king(opp);
+    let occ_after = (b.occupied() ^ m.from.bitboard()) | m.to.bitboard();
+    let piece = m.promotion.unwrap_or(moved);
+
+    let direct = match piece {
+        Piece::Pawn => has_sq(get_pawn_attacks(opp_king, opp), m.to),
+        Piece::Knight => has_sq(get_knight_moves(opp_king), m.to),
+        Piece::Bishop => {
+            has_sq(get_bishop_rays(opp_king), m.to)
+                && has_sq(get_bishop_moves(opp_king, occ_after), m.to)
+        }
+        Piece::Rook => {
+            has_sq(get_rook_rays(opp_king), m.to)
+                && has_sq(get_rook_moves(opp_king, occ_after), m.to)
+        }
+        Piece::Queen => {
+            (has_sq(get_bishop_rays(opp_king), m.to)
+                && has_sq(get_bishop_moves(opp_king, occ_after), m.to))
+                || (has_sq(get_rook_rays(opp_king), m.to)
+                    && has_sq(get_rook_moves(opp_king, occ_after), m.to))
+        }
+        Piece::King => false,
+    };
+    if direct {
+        return true;
+    }
+
+    let not_from = !m.from.bitboard().0;
+    if has_sq(get_bishop_rays(opp_king), m.from) && !has_sq(get_line_rays(opp_king, m.from), m.to) {
+        let sliders = (b.colored_pieces(stm, Piece::Bishop).0
+            | b.colored_pieces(stm, Piece::Queen).0)
+            & not_from;
+        if (get_bishop_moves(opp_king, occ_after).0 & sliders) != 0 {
+            return true;
+        }
+    }
+    if has_sq(get_rook_rays(opp_king), m.from) && !has_sq(get_line_rays(opp_king, m.from), m.to) {
+        let sliders = (b.colored_pieces(stm, Piece::Rook).0
+            | b.colored_pieces(stm, Piece::Queen).0)
+            & not_from;
+        if (get_rook_moves(opp_king, occ_after).0 & sliders) != 0 {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[inline]
@@ -1287,28 +1358,31 @@ impl<'a> Worker<'a> {
             }
             let v = moves.pick(i);
             let m = v.move_val();
-            let mut child = b.clone();
-            child.play_unchecked(m);
-            let gives_check = !child.checkers().is_empty();
             if self.selective && !check {
-                let thr = if gives_check { -100 } else { 0 };
+                let mut gc: Option<bool> = None;
                 let ok = if v.exchange == SEE_GOOD {
                     true
-                } else if v.exchange == SEE_BAD && thr == 0 {
-                    false
+                } else if v.exchange == SEE_BAD {
+                    let g = *gc.get_or_insert_with(|| gives_check(b, m));
+                    g && see_ge(b, m, -100)
+                } else if see_ge(b, m, 0) {
+                    true
                 } else {
-                    see_ge(b, m, thr)
+                    let g = *gc.get_or_insert_with(|| gives_check(b, m));
+                    g && see_ge(b, m, -100)
                 };
                 if !ok {
                     continue;
                 }
-                if !gives_check
-                    && m.promotion.is_none()
+                if m.promotion.is_none()
                     && static_eval + capture(b, m).map(value).unwrap_or(0) + 170 < alpha
+                    && !*gc.get_or_insert_with(|| gives_check(b, m))
                 {
                     continue;
                 }
             }
+            let mut child = b.clone();
+            child.play_unchecked(m);
             self.tt.prefetch(child.hash());
             searched_any = true;
             self.prepare_child(b, m, ply, ext, false);
@@ -1627,45 +1701,49 @@ impl<'a> Worker<'a> {
             } else {
                 0
             };
-            let mut child = b.clone();
-            child.play_unchecked(m);
-            let gives_check = !child.checkers().is_empty();
             if quiet {
                 quiet_count += 1;
             }
+            let mut gc: Option<bool> = None;
             if self.selective
                 && searched > 0
                 && !root
                 && !check
-                && !gives_check
                 && m.promotion.is_none()
                 && Some(m) != ttmove
                 && best > -MATE_THRESHOLD
             {
+                let is_check = |gc: &mut Option<bool>| *gc.get_or_insert_with(|| gives_check(b, m));
                 if quiet && !pv {
-                    if depth <= 7 && quiet_count > (3 + depth * depth) / (2 - (improving as i32)) {
+                    if depth <= 7
+                        && quiet_count > (3 + depth * depth) / (2 - (improving as i32))
+                        && !is_check(&mut gc)
+                    {
                         picker.skip_quiets();
                         continue;
                     }
-                    if depth <= 6 && static_eval + 100 * depth + 80 <= alpha {
+                    if depth <= 6 && static_eval + 100 * depth + 80 <= alpha && !is_check(&mut gc) {
                         picker.skip_quiets();
                         continue;
                     }
-                    if depth <= 4 && hist < -2000 * depth {
+                    if depth <= 4 && hist < -2000 * depth && !is_check(&mut gc) {
                         continue;
                     }
                 }
-                if depth <= 7 {
+                if depth <= 7 && gc != Some(true) {
                     let thr = if quiet {
                         -20 * depth * depth
                     } else {
                         -90 * depth
                     };
-                    if v.exchange != SEE_GOOD && !see_ge(b, m, thr) {
+                    if v.exchange != SEE_GOOD && !see_ge(b, m, thr) && !is_check(&mut gc) {
                         continue;
                     }
                 }
             }
+            let mut child = b.clone();
+            child.play_unchecked(m);
+            let gives_check = gc.unwrap_or_else(|| !child.checkers().is_empty());
             if root
                 && self.tid == 0
                 && self.report_currmove
@@ -2315,6 +2393,30 @@ mod tests {
         let n = MoveList::new(&Board::default(), true);
         assert!(n.any_legal);
         assert_eq!(n.len, 0);
+    }
+    #[test]
+    fn gives_check_matches_played_legal_moves() {
+        let positions = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "4k3/8/8/8/8/8/4B3/4R1K1 w - - 0 1",
+            "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+            "4k3/P7/8/8/8/8/8/4K3 w - - 0 1",
+        ];
+        for fen in positions {
+            let b: Board = fen.parse().unwrap();
+            let moves = MoveBuf::<MAX_MOVES>::new(&b, false);
+            for item in moves.items() {
+                let m = item.move_val();
+                let mut child = b.clone();
+                child.play_unchecked(m);
+                assert_eq!(
+                    gives_check(&b, m),
+                    !child.checkers().is_empty(),
+                    "position {fen}, move {m}"
+                );
+            }
+        }
     }
     #[test]
     fn legal_empty() {
