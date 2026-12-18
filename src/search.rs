@@ -4,7 +4,6 @@
 use crate::eval_stack::{EvalStack, MAX_PLY};
 use crate::model::Model;
 use crate::see::{capture, see_ge, tactical, value};
-use crate::tuning;
 use cozy_chess::util::display_uci_move;
 use cozy_chess::{
     get_bishop_moves, get_king_moves, get_knight_moves, get_pawn_attacks, get_rook_moves, Board,
@@ -1424,33 +1423,23 @@ impl<'a> Worker<'a> {
             && !pv
             && beta.abs() < MATE_THRESHOLD
         {
-            let rfp_margin = tuning::RFP_LINEAR * depth + tuning::RFP_QUAD * depth * depth
-                - tuning::RFP_IMPROVE * (improving as i32);
-            if depth <= tuning::RFP_DEPTH && static_eval - rfp_margin >= beta {
+            let rfp_margin = 75 * depth + 5 * depth * depth - 25 * (improving as i32);
+            if depth <= 7 && static_eval - rfp_margin >= beta {
                 return Ok(if has_legal(b) {
                     (static_eval + beta).div_euclid(2)
                 } else {
                     self.draw_score(ply)
                 });
             }
-            if depth <= tuning::RAZOR_DEPTH
-                && static_eval + tuning::RAZOR_BASE + tuning::RAZOR_PER_DEPTH * depth < alpha
-            {
+            if depth <= 3 && static_eval + 180 + 120 * depth < alpha {
                 let razor = self.qsearch(b, ply, alpha, beta)?;
                 if razor <= alpha {
                     return Ok(razor);
                 }
                 self.pvlen[ply] = ply;
             }
-            if allow_null
-                && depth >= tuning::NMP_MIN_DEPTH
-                && static_eval >= beta
-                && nonpawn(b) >= tuning::NMP_NONPAWN
-                && i32::from(clock) < tuning::NMP_CLOCK
-            {
-                let r = tuning::NMP_BASE
-                    + depth / tuning::NMP_DEPTH_DIV
-                    + ((static_eval - beta) / tuning::NMP_EVAL_DIV).clamp(0, tuning::NMP_EVAL_MAX);
+            if allow_null && depth >= 3 && static_eval >= beta && nonpawn(b) >= 500 && clock < 80 {
+                let r = 3 + depth / 3 + ((static_eval - beta) / 200).clamp(0, 3);
                 let nmp_skip = probe.is_some_and(|e| {
                     e.clock_ok(clock)
                         && e.depth as i32 >= depth - r
@@ -1502,14 +1491,14 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
-            let pb = beta + tuning::PROBCUT_MARGIN - 30 * (improving as i32);
+            let pb = beta + 180 - 30 * (improving as i32);
             let skip = probe.is_some_and(|e| {
                 e.clock_ok(clock)
                     && e.depth as i32 >= depth - 3
                     && (e.flag == EXACT || e.flag == UPPER)
                     && tscore < pb
             });
-            if depth >= tuning::PROBCUT_DEPTH && pb.abs() < MATE_THRESHOLD && !skip {
+            if depth >= 5 && pb.abs() < MATE_THRESHOLD && !skip {
                 let mut caps = MoveBuf::<96>::new(b, true);
                 let defer = self.score_moves(b, &mut caps, ttmove, ply, 0);
                 for i in 0..caps.len {
@@ -1537,15 +1526,7 @@ impl<'a> Worker<'a> {
                     self.reps.push(repetition_key(&child));
                     let r = self.qsearch(&child, ply + 1, -pb, 1 - pb).and_then(|s| {
                         if -s >= pb {
-                            self.search(
-                                &child,
-                                depth - tuning::PROBCUT_DEPTH_REDUCTION,
-                                ply + 1,
-                                -pb,
-                                1 - pb,
-                                true,
-                                None,
-                            )
+                            self.search(&child, depth - 4, ply + 1, -pb, 1 - pb, true, None)
                         } else {
                             Ok(s)
                         }
@@ -1557,7 +1538,7 @@ impl<'a> Worker<'a> {
                             key,
                             Some(m),
                             s,
-                            depth - tuning::PROBCUT_TT_DEPTH_REDUCTION,
+                            depth - 3,
                             LOWER,
                             raw_eval,
                             clock,
@@ -1579,17 +1560,17 @@ impl<'a> Worker<'a> {
             && !root
             && excluded.is_none()
             && !check
-            && depth >= tuning::SINGULAR_DEPTH
+            && depth >= 8
             && ext < 8
             && tscore.abs() < MATE_THRESHOLD
         {
             if let (Some(e), Some(tm)) = (probe, ttmove) {
                 if e.clock_ok(clock)
-                    && e.depth as i32 >= depth - tuning::SINGULAR_REDUCTION
+                    && e.depth as i32 >= depth - 3
                     && (e.flag == EXACT || e.flag == LOWER)
                     && b.is_legal(tm)
                 {
-                    let sb = tscore - tuning::SINGULAR_MARGIN * depth;
+                    let sb = tscore - 2 * depth;
                     let saved = self.frames[ply];
                     self.frames[ply].cut_node = false;
                     let v = self.search(b, (depth - 1) / 2, ply, sb - 1, sb, false, Some(tm))?;
@@ -1662,22 +1643,15 @@ impl<'a> Worker<'a> {
                 && best > -MATE_THRESHOLD
             {
                 if quiet && !pv {
-                    if depth <= tuning::QUIET_COUNT_DEPTH
-                        && quiet_count > (3 + depth * depth) / (2 - (improving as i32))
-                    {
+                    if depth <= 7 && quiet_count > (3 + depth * depth) / (2 - (improving as i32)) {
                         picker.skip_quiets();
                         continue;
                     }
-                    if depth <= tuning::FUTILITY_DEPTH
-                        && static_eval + tuning::FUTILITY_PER_DEPTH * depth + tuning::FUTILITY_BASE
-                            <= alpha
-                    {
+                    if depth <= 6 && static_eval + 100 * depth + 80 <= alpha {
                         picker.skip_quiets();
                         continue;
                     }
-                    if depth <= tuning::QUIET_FUTILITY_DEPTH
-                        && hist < -tuning::QUIET_FUTILITY_PER_DEPTH * depth
-                    {
+                    if depth <= 4 && hist < -2000 * depth {
                         continue;
                     }
                 }
@@ -1785,9 +1759,7 @@ impl<'a> Worker<'a> {
                 self.set_pv(ply, m);
                 if alpha >= beta {
                     if excluded.is_none() {
-                        let bonus = (tuning::HISTORY_BONUS_DEPTH_SQUARE * depth * depth
-                            + tuning::HISTORY_BONUS_DEPTH_LINEAR * depth)
-                            .min(tuning::HISTORY_BONUS_MAX);
+                        let bonus = (24 * depth * depth + 40 * depth).min(1600);
                         for slot in &tried_caps[..tried_caps_len] {
                             // Safety: `tried_caps[..tried_caps_len]` is initialized before `tried_caps_len` advances.
                             let (other, c) = unsafe { slot.assume_init() };
@@ -1875,10 +1847,7 @@ fn reductions() -> &'static [i8] {
         let mut r = vec![0; MAX_PLY * MAX_MOVES];
         for d in 1..MAX_PLY {
             for m in 1..MAX_MOVES {
-                r[d * MAX_MOVES + m] = ((tuning::LMR_OFFSET_X100 as f64) / 100.0
-                    + (d as f64).ln() * (m as f64).ln()
-                        / ((tuning::LMR_DIVISOR_X100 as f64) / 100.0))
-                    as i8;
+                r[d * MAX_MOVES + m] = (0.90 + (d as f64).ln() * (m as f64).ln() / 2.15) as i8;
             }
         }
         r

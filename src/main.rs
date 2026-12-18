@@ -5,7 +5,6 @@ mod model;
 mod search;
 mod see;
 mod simd;
-mod tuning;
 
 use cozy_chess::util::parse_uci_move;
 use cozy_chess::{Board, Color, Move};
