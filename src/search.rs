@@ -496,6 +496,26 @@ pub fn repetition_key(b: &Board) -> u64 {
 
 #[inline]
 fn has_legal(b: &Board) -> bool {
+    if b.checkers().is_empty() {
+        let stm = b.side_to_move();
+        let occ = b.occupied().0;
+        let not_pinned = !b.pinned();
+        let unpinned_pawns = (b.colored_pieces(stm, Piece::Pawn) & not_pinned).0;
+        let push = if stm == Color::White {
+            (unpinned_pawns << 8) & !occ
+        } else {
+            (unpinned_pawns >> 8) & !occ
+        };
+        if push != 0 {
+            return true;
+        }
+        let own = b.colors(stm);
+        for sq in b.colored_pieces(stm, Piece::Knight) & not_pinned {
+            if !(get_knight_moves(sq) & !own).is_empty() {
+                return true;
+            }
+        }
+    }
     b.generate_moves(|_| true)
 }
 
