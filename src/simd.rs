@@ -101,11 +101,26 @@ mod avx {
         if i + 16 <= n {
             let x = _mm_loadu_si128(ap.add(i).cast());
             let one = _mm_set1_epi16(1);
-            let q0 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[0].add(i).cast())), one);
-            let q1 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[1].add(i).cast())), one);
-            let q2 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[2].add(i).cast())), one);
-            let q3 = _mm_madd_epi16(_mm_maddubs_epi16(x, _mm_loadu_si128(p[3].add(i).cast())), one);
-            r = _mm_add_epi32(r, _mm_hadd_epi32(_mm_hadd_epi32(q0, q1), _mm_hadd_epi32(q2, q3)));
+            let q0 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[0].add(i).cast())),
+                one,
+            );
+            let q1 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[1].add(i).cast())),
+                one,
+            );
+            let q2 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[2].add(i).cast())),
+                one,
+            );
+            let q3 = _mm_madd_epi16(
+                _mm_maddubs_epi16(x, _mm_loadu_si128(p[3].add(i).cast())),
+                one,
+            );
+            r = _mm_add_epi32(
+                r,
+                _mm_hadd_epi32(_mm_hadd_epi32(q0, q1), _mm_hadd_epi32(q2, q3)),
+            );
             i += 16;
         }
         let mut out = [0i32; 4];
