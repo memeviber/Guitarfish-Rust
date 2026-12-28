@@ -23,6 +23,7 @@ const MATE_THRESHOLD: i32 = 30000;
 const EXACT: u8 = 1;
 const LOWER: u8 = 2;
 const UPPER: u8 = 3;
+const LMR_SCALE: i32 = 1024;
 const MAX_MOVES: usize = 256;
 const HISTORY_LIMIT: i32 = 16384;
 const CORR_SIZE: usize = 16384;
@@ -1185,7 +1186,7 @@ struct Worker<'a> {
     root_moves: Option<Vec<Move>>,
     root_node_counts: [(Move, u64); MAX_MOVES],
     root_node_len: usize,
-    reductions: &'static [i8],
+    reductions: &'static [i16],
     pv: Vec<[Move; MAX_PLY]>,
     pvlen: [usize; MAX_PLY],
 }
@@ -1896,6 +1897,7 @@ impl<'a> Worker<'a> {
         let mut tried_len = 0usize;
         let mut tried_caps = [MaybeUninit::<u16>::uninit(); 128];
         let mut tried_caps_len = 0usize;
+        let mut tt_cap = false;
 
         while let Some(v) = picker.next(
             b,
@@ -1919,6 +1921,9 @@ impl<'a> Worker<'a> {
             let moved = v.moved_code();
             let cap_code = v.cap_code();
             let quiet = cap_code == NO_CAP && !v.has_promo();
+            if searched == 0 && Some(m) == ttmove {
+                tt_cap = !quiet;
+            }
             let hist = if quiet && searched > 0 {
                 if v.score < 800_000 {
                     v.score
@@ -2013,17 +2018,33 @@ impl<'a> Worker<'a> {
                 && !gives_check
                 && extension <= 0
             {
-                reduction = self.reductions[depth.min((MAX_PLY - 1) as i32) as usize * MAX_MOVES
+                let mut r = self.reductions[depth.min((MAX_PLY - 1) as i32) as usize * MAX_MOVES
                     + (searched + 1).min(MAX_MOVES - 1)] as i32;
-                reduction += (!pv as i32)
-                    + ((!improving && ply > 0) as i32)
-                    + (self.frames[ply].cut_node as i32)
-                    - (tt_pv as i32);
-                if self.tid > 0 && ((depth + self.tid as i32 + searched as i32) & 7) == 0 {
-                    reduction += 1;
+                if !pv {
+                    r += LMR_SCALE;
                 }
-                reduction -= (self.killers[ply].contains(&Some(m)) as i32) + hist.div_euclid(10240);
-                reduction = reduction.clamp(0, (d - 1).max(0));
+                if !improving && ply > 0 {
+                    r += 768;
+                }
+                if self.frames[ply].cut_node {
+                    r += LMR_SCALE;
+                }
+                if tt_pv {
+                    r -= LMR_SCALE;
+                }
+                if tt_cap {
+                    r += 512;
+                }
+                if self.tid > 0 && ((depth + self.tid as i32 + searched as i32) & 7) == 0 {
+                    r += 512;
+                }
+                if self.killers[ply].contains(&Some(m)) {
+                    r -= LMR_SCALE;
+                }
+                if quiet {
+                    r -= hist / 10;
+                }
+                reduction = ((r + 512) >> 10).clamp(0, (d - 1).max(0));
             }
             let nodes_before = if root { self.nodes } else { 0 };
             self.reps.push(repetition_key(&child));
@@ -2162,13 +2183,14 @@ impl<'a> Worker<'a> {
     }
 }
 
-fn reductions() -> &'static [i8] {
-    static RED: std::sync::OnceLock<Vec<i8>> = std::sync::OnceLock::new();
+fn reductions() -> &'static [i16] {
+    static RED: std::sync::OnceLock<Vec<i16>> = std::sync::OnceLock::new();
     RED.get_or_init(|| {
-        let mut r = vec![0; MAX_PLY * MAX_MOVES];
+        let mut r = vec![0i16; MAX_PLY * MAX_MOVES];
         for d in 1..MAX_PLY {
             for m in 1..MAX_MOVES {
-                r[d * MAX_MOVES + m] = (0.90 + (d as f64).ln() * (m as f64).ln() / 2.15) as i8;
+                let val = 0.90 + (d as f64).ln() * (m as f64).ln() / 2.15;
+                r[d * MAX_MOVES + m] = (val * LMR_SCALE as f64).round() as i16;
             }
         }
         r

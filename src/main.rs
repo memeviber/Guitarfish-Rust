@@ -368,6 +368,8 @@ fn bench_command(
         "info string bench depth={} threads={} nodes={} time={}ms nps={}",
         depth, threads, total_nodes, elapsed_ms, nps
     ));
+    tt.clear();
+    state.clear();
 }
 
 fn main() {
