@@ -1,12 +1,9 @@
 //! V9 NNUE loading and evaluation.
-use crate::simd::{dot4_u8_i8, dot_u8_i8, fc1_v9_screlu, init_i16, v9_activate_i16};
+use crate::simd::{dot48_u8_i8, init_i16, v9_activate_fc1_screlu, v9_fc2_screlu};
 use std::fs;
 use std::path::Path;
 
 const EMBEDDED_V9_NET: &[u8] = include_bytes!("..\\models\\guitarfish_v9.gfnet");
-
-#[repr(align(32))]
-struct AlignedAct([u8; 2048]);
 
 pub enum Model {
     V9 {
@@ -195,38 +192,20 @@ impl Model {
             } => {
                 let width = ft_bias.len();
                 let width2 = width * 2;
-                let mut act_buf = AlignedAct([0u8; 2048]);
-                let act = &mut act_buf.0[..width2];
-                for perspective in 0..2 {
-                    let offset = (stm ^ perspective) * width;
-                    v9_activate_i16(
-                        &ints[offset..offset + width],
-                        &mut act[perspective * width..(perspective + 1) * width],
-                    );
-                }
+                let (ints0, ints1) = if stm == 0 {
+                    (&ints[..width], &ints[width..width2])
+                } else {
+                    (&ints[width..width2], &ints[..width])
+                };
 
                 let mut hidden = [0u8; 48];
                 let (h1_out, h2_out) = hidden.split_at_mut(32);
-                fc1_v9_screlu(act, h1, h1_bias, h1_out);
-
-                for output in (0..16).step_by(4) {
-                    let sums = dot4_u8_i8(
-                        h1_out,
-                        &h2[output * 32..(output + 1) * 32],
-                        &h2[(output + 1) * 32..(output + 2) * 32],
-                        &h2[(output + 2) * 32..(output + 3) * 32],
-                        &h2[(output + 3) * 32..(output + 4) * 32],
-                    );
-                    for lane in 0..4 {
-                        let value =
-                            ((h2_bias[output + lane] + sums[lane]) >> 5).clamp(0, 127) as u32;
-                        h2_out[output + lane] = ((value * value) / 127) as u8;
-                    }
-                }
+                v9_activate_fc1_screlu(ints0, ints1, h1, h1_bias, h1_out);
+                v9_fc2_screlu(h1_out, h2, h2_bias, h2_out);
 
                 let bucket = ((piece_count.saturating_sub(1)) / 4).min(7);
                 let output_row = &out[bucket * 48..(bucket + 1) * 48];
-                let value = out_bias[bucket] + dot_u8_i8(&hidden, output_row);
+                let value = out_bias[bucket] + dot48_u8_i8(&hidden, output_row);
                 let fixed_scale = (scale * 1024.0).round() as i64;
                 (((value as i64 * fixed_scale) / (127 * 1024)) as i32).clamp(-28000, 28000)
             }

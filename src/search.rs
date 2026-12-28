@@ -3,11 +3,14 @@
 //! Correction History, Threat-Aware History, Double/Negative Extensions, and bmFrac Timeman.
 use crate::eval_stack::{EvalStack, MAX_PLY};
 use crate::model::Model;
-use crate::see::{capture, see_ge, tactical, value};
+#[cfg(test)]
+use crate::see::tactical;
+use crate::see::{capture, see_ge, value};
 use cozy_chess::util::display_uci_move;
 use cozy_chess::{
     get_bishop_moves, get_bishop_rays, get_king_moves, get_knight_moves, get_line_rays,
-    get_pawn_attacks, get_rook_moves, get_rook_rays, BitBoard, Board, Color, Move, Piece, Square,
+    get_pawn_attacks, get_rook_moves, get_rook_rays, BitBoard, Board, Color, Move, Piece, Rank,
+    Square,
 };
 use std::io::{self, Write};
 use std::mem::MaybeUninit;
@@ -27,6 +30,7 @@ const CORR_MAX: i32 = 16384;
 const SEE_UNKNOWN: i8 = 0;
 const SEE_GOOD: i8 = 1;
 const SEE_BAD: i8 = -1;
+const NO_CAP: u8 = 7;
 const EMPTY: Move = Move {
     from: Square::A1,
     to: Square::A1,
@@ -235,6 +239,9 @@ impl Table {
         let want_tag = key & !0xFFu64;
         let clock_b = Entry::clock_bucket(clock);
         let mut victim = 0usize;
+        let mut victim_empty = false;
+        let mut victim_age = 0u8;
+        let mut victim_depth = 0u8;
         let mut quality = i32::MAX;
         let mut old_matched = false;
         let mut old_best = 0u16;
@@ -242,12 +249,15 @@ impl Table {
 
         for (i, slot) in slots.iter().enumerate() {
             let (kx, d) = slot.load();
-            let e = Entry::unpack(kx, d);
-            if e.flag == 0 {
+            let raw_flag = ((d >> 56) & 3) as u8;
+            if raw_flag == 0 {
                 victim = i;
+                victim_empty = true;
                 break;
             }
-            if e.key_tag == want_tag {
+            let kw = kx ^ d;
+            if (kw & !0xFFu64) == want_tag {
+                let e = Entry::unpack(kx, d);
                 let keep = e.clock_b == clock_b
                     && ((depth == 0 && e.depth > 0)
                         || (e.age == self.age
@@ -281,21 +291,24 @@ impl Table {
                 old_tt_pv = e.tt_pv;
                 break;
             }
-            let q = e.depth as i32
-                + (if e.flag == EXACT { 4 } else { 0 })
-                + (if e.tt_pv { 2 } else { 0 })
-                - 8 * self.age.wrapping_sub(e.age).min(8) as i32;
+            let raw_depth = (d >> 48) as u8;
+            let raw_tt_pv = (d >> 63) != 0;
+            let raw_age = kw as u8;
+            let q = raw_depth as i32
+                + (if raw_flag == EXACT { 4 } else { 0 })
+                + (if raw_tt_pv { 2 } else { 0 })
+                - 8 * self.age.wrapping_sub(raw_age).min(8) as i32;
             if q < quality {
                 quality = q;
                 victim = i;
+                victim_empty = false;
+                victim_age = raw_age;
+                victim_depth = raw_depth;
             }
         }
-        if depth == 0 && !old_matched {
-            let (kx, d) = slots[victim].load();
-            let old = Entry::unpack(kx, d);
-            if old.flag != 0 && old.age == self.age && old.depth > 0 {
-                return;
-            }
+        if depth == 0 && !old_matched && !victim_empty && victim_age == self.age && victim_depth > 0
+        {
+            return;
         }
         let adjusted = if score >= MATE_THRESHOLD {
             score + ply as i32
@@ -336,8 +349,7 @@ impl Table {
             .flat_map(|b| b.0.iter())
             .filter(|s| {
                 let (kx, d) = s.load();
-                let e = Entry::unpack(kx, d);
-                e.flag != 0 && e.age == self.age
+                ((d >> 56) & 3) != 0 && ((kx ^ d) as u8) == self.age
             })
             .count();
         filled * 1000 / (n * 4)
@@ -480,13 +492,15 @@ pub fn format_move(b: &Board, m: Move, chess960: bool) -> String {
 
 /// Repetition identity differs from TT identity if FEN has unusable EP rights.
 pub fn repetition_key(b: &Board) -> u64 {
-    if b.en_passant().is_some() {
-        let pawns = b.colored_pieces(b.side_to_move(), Piece::Pawn);
-        let has_ep = b.generate_moves_for(pawns, |group| {
-            group
-                .into_iter()
-                .any(|m| m.from.file() != m.to.file() && b.piece_on(m.to).is_none())
-        });
+    if let Some(ep_file) = b.en_passant() {
+        let stm = b.side_to_move();
+        let ep_sq = Square::new(ep_file, Rank::Sixth.relative_to(stm));
+        let candidates = get_pawn_attacks(ep_sq, !stm) & b.colored_pieces(stm, Piece::Pawn);
+        if candidates.is_empty() {
+            return b.hash_without_ep();
+        }
+        let ep_bb = ep_sq.bitboard();
+        let has_ep = b.generate_moves_for(candidates, |group| !(group.to & ep_bb).is_empty());
         if !has_ep {
             return b.hash_without_ep();
         }
@@ -587,7 +601,7 @@ fn gives_check(b: &Board, m: Move) -> bool {
         let sliders = (b.colored_pieces(stm, Piece::Bishop).0
             | b.colored_pieces(stm, Piece::Queen).0)
             & not_from;
-        if (get_bishop_moves(opp_king, occ_after).0 & sliders) != 0 {
+        if sliders != 0 && (get_bishop_moves(opp_king, occ_after).0 & sliders) != 0 {
             return true;
         }
     }
@@ -595,12 +609,38 @@ fn gives_check(b: &Board, m: Move) -> bool {
         let sliders = (b.colored_pieces(stm, Piece::Rook).0
             | b.colored_pieces(stm, Piece::Queen).0)
             & not_from;
-        if (get_rook_moves(opp_king, occ_after).0 & sliders) != 0 {
+        if sliders != 0 && (get_rook_moves(opp_king, occ_after).0 & sliders) != 0 {
             return true;
         }
     }
 
     false
+}
+
+#[inline]
+fn piece_value(code: u8) -> i32 {
+    if code == Piece::Pawn as u8 {
+        value(Piece::Pawn)
+    } else if code == Piece::Knight as u8 {
+        value(Piece::Knight)
+    } else if code == Piece::Bishop as u8 {
+        value(Piece::Bishop)
+    } else if code == Piece::Rook as u8 {
+        value(Piece::Rook)
+    } else if code == Piece::Queen as u8 {
+        value(Piece::Queen)
+    } else {
+        value(Piece::King)
+    }
+}
+
+#[inline]
+fn cap_value(code: u8) -> i32 {
+    if code == NO_CAP {
+        0
+    } else {
+        piece_value(code)
+    }
 }
 
 #[inline]
@@ -672,19 +712,24 @@ fn enemy_attacks(b: &Board) -> u64 {
 }
 
 #[inline]
-fn piece_to(b: &Board, m: Move) -> usize {
-    ((usize::from(b.side_to_move() == Color::Black) * 6
-        + b.piece_on(m.from).expect("legal move") as usize)
-        * 64)
-        + m.to as usize
+fn piece_to_raw(side: usize, moved: usize, to: usize) -> usize {
+    ((side * 6 + moved) * 64) + to
 }
 
 #[inline]
-fn quiet_index(b: &Board, m: Move, threatened: u64) -> usize {
-    let side = usize::from(b.side_to_move() == Color::Black);
-    let f_atk = usize::from((threatened & m.from.bitboard().0) != 0);
-    let t_atk = usize::from((threatened & m.to.bitboard().0) != 0);
-    (((side * 64 + m.from as usize) * 64 + m.to as usize) * 2 + f_atk) * 2 + t_atk
+fn piece_to(b: &Board, m: Move) -> usize {
+    piece_to_raw(
+        usize::from(b.side_to_move() == Color::Black),
+        b.piece_on(m.from).expect("legal move") as usize,
+        m.to as usize,
+    )
+}
+
+#[inline]
+fn quiet_index_raw(side: usize, from: usize, to: usize, threatened: u64) -> usize {
+    let f_atk = ((threatened >> from) & 1) as usize;
+    let t_atk = ((threatened >> to) & 1) as usize;
+    (((side * 64 + from) * 64 + to) * 2 + f_atk) * 2 + t_atk
 }
 
 #[inline]
@@ -698,12 +743,38 @@ fn gravity(old: i16, bonus: i32) -> i16 {
 struct Scored {
     mv: u16,
     exchange: i8,
+    meta: u8, // bits 0..3: moved piece (`Piece as u8`), bits 3..6: cap (`Piece as u8` | NO_CAP)
     score: i32,
 }
 impl Scored {
     #[inline]
     fn move_val(self) -> Move {
         Entry::decode_move(self.mv)
+    }
+    #[inline]
+    fn from_sq(self) -> usize {
+        (self.mv & 63) as usize
+    }
+    #[inline]
+    fn to_sq(self) -> usize {
+        ((self.mv >> 6) & 63) as usize
+    }
+    #[inline]
+    fn has_promo(self) -> bool {
+        (self.mv & 0x7000) != 0
+    }
+    #[inline]
+    fn moved_code(self) -> usize {
+        (self.meta & 7) as usize
+    }
+    #[inline]
+    fn cap_code(self) -> u8 {
+        (self.meta >> 3) & 7
+    }
+    #[inline]
+    fn set_cap(&mut self, cap: Option<Piece>) {
+        let code = cap.map_or(NO_CAP, |c| c as u8);
+        self.meta = (self.meta & 7) | (code << 3);
     }
 }
 
@@ -713,6 +784,41 @@ struct MoveBuf<const N: usize> {
     any_legal: bool,
 }
 type MoveList = MoveBuf<MAX_MOVES>;
+
+#[inline(always)]
+fn push_bb<const N: usize>(buf: &mut MoveBuf<N>, base: u16, meta: u8, mut bb: u64) {
+    while bb != 0 {
+        let to = bb.trailing_zeros() as u16;
+        bb &= bb - 1;
+        assert!(buf.len < N, "move buffer overflow");
+        buf.data[buf.len].write(Scored {
+            mv: base | (to << 6),
+            exchange: SEE_UNKNOWN,
+            meta,
+            score: 0,
+        });
+        buf.len += 1;
+    }
+}
+
+#[inline(always)]
+fn push_promos<const N: usize>(buf: &mut MoveBuf<N>, base: u16, meta: u8, mut bb: u64) {
+    while bb != 0 {
+        let to = bb.trailing_zeros() as u16;
+        bb &= bb - 1;
+        let sq_base = base | (to << 6);
+        assert!(buf.len + 4 <= N, "move buffer overflow");
+        for promo in [4u16, 3, 2, 1] {
+            buf.data[buf.len].write(Scored {
+                mv: sq_base | (promo << 12),
+                exchange: SEE_UNKNOWN,
+                meta,
+                score: 0,
+            });
+            buf.len += 1;
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
@@ -731,7 +837,6 @@ struct MovePicker {
     tt_raw: Option<u16>,
     noisies: MoveBuf<128>,
     noisy_cur: usize,
-    bad: [MaybeUninit<Scored>; 128],
     bad_len: usize,
     bad_cur: usize,
     quiets: MoveBuf<MAX_MOVES>,
@@ -748,7 +853,6 @@ impl MovePicker {
             tt_raw: ttmove.map(|m| Entry::encode_move(Some(m))),
             noisies: MoveBuf::empty(),
             noisy_cur: 0,
-            bad: [MaybeUninit::uninit(); 128],
             bad_len: 0,
             bad_cur: 0,
             quiets: MoveBuf::empty(),
@@ -783,9 +887,12 @@ impl MovePicker {
                             && (!root || root_moves.is_none_or(|r| r.contains(&tm)))
                             && b.is_legal(tm)
                         {
+                            let moved = b.piece_on(tm.from).expect("legal move") as u8;
+                            let cap = capture(b, tm).map_or(NO_CAP, |c| c as u8);
                             return Some(Scored {
                                 mv: Entry::encode_move(Some(tm)),
                                 exchange: SEE_UNKNOWN,
+                                meta: moved | (cap << 3),
                                 score: 2_000_000_000,
                             });
                         }
@@ -793,36 +900,48 @@ impl MovePicker {
                 }
                 Stage::GenNoisies => {
                     MoveBuf::<MAX_MOVES>::fill_split(b, &mut self.noisies, &mut self.quiets);
-                    for v in self.noisies.items_mut() {
+                    let stm = usize::from(b.side_to_move() == Color::Black);
+                    let mut i = 0;
+                    while i < self.noisies.len {
+                        if Some(self.noisies.items()[i].mv) == self.tt_raw {
+                            let last = self.noisies.len - 1;
+                            self.noisies.items_mut().swap(i, last);
+                            self.noisies.len = last;
+                            continue;
+                        }
+                        let v = &mut self.noisies.items_mut()[i];
                         let m = v.move_val();
                         let cap = capture(b, m);
+                        v.set_cap(cap);
                         let mut score = 16 * cap.map(value).unwrap_or(0)
-                            - value(b.piece_on(m.from).unwrap())
+                            - piece_value(v.moved_code() as u8)
                             + m.promotion.map(value).unwrap_or(0);
                         if let Some(c) = cap {
-                            score += history.cap[piece_to(b, m) * 6 + c as usize] as i32;
+                            score += history.cap
+                                [piece_to_raw(stm, v.moved_code(), v.to_sq()) * 6 + c as usize]
+                                as i32;
                         }
                         v.score = score;
+                        i += 1;
                     }
                     self.noisy_cur = 0;
                     self.stage = Stage::GoodNoisies;
                 }
                 Stage::GoodNoisies => {
+                    let stm = usize::from(b.side_to_move() == Color::Black);
                     while self.noisy_cur < self.noisies.len {
                         let mut v = self.noisies.pick(self.noisy_cur);
                         self.noisy_cur += 1;
-                        if Some(v.mv) == self.tt_raw {
-                            continue;
-                        }
                         let m = v.move_val();
                         if Some(m) == excluded
                             || (root && root_moves.is_some_and(|r| !r.contains(&m)))
                         {
                             continue;
                         }
-                        let cap = capture(b, m);
-                        let thr = if let Some(c) = cap {
-                            let ch = history.cap[piece_to(b, m) * 6 + c as usize] as i32;
+                        let cap_code = v.cap_code();
+                        let thr = if cap_code != NO_CAP {
+                            let ch = history.cap[piece_to_raw(stm, v.moved_code(), v.to_sq()) * 6
+                                + cap_code as usize] as i32;
                             (-ch / 32).clamp(-200, 200)
                         } else {
                             0
@@ -834,44 +953,62 @@ impl MovePicker {
                         }
                         v.exchange = SEE_BAD;
                         v.score -= 100_000;
-                        if self.bad_len < self.bad.len() {
-                            self.bad[self.bad_len].write(v);
-                            self.bad_len += 1;
-                        }
+                        // Invariant: `self.bad_len < self.noisy_cur <= self.noisies.len <= 128`,
+                        // so `self.noisies.data[..self.noisy_cur]` holds only already-consumed slots.
+                        self.noisies.data[self.bad_len].write(v);
+                        self.bad_len += 1;
                     }
                     self.stage = Stage::GenQuiets;
                 }
                 Stage::GenQuiets => {
+                    if self.tt_raw.is_some() {
+                        let mut i = 0;
+                        while i < self.quiets.len {
+                            if Some(self.quiets.items()[i].mv) == self.tt_raw {
+                                let last = self.quiets.len - 1;
+                                self.quiets.items_mut().swap(i, last);
+                                self.quiets.len = last;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    if self.quiets.len == 0 {
+                        self.stage = Stage::BadNoisies;
+                        continue;
+                    }
                     let thr = *self.threatened.get_or_insert_with(|| enemy_attacks(b));
-                    let k0 = killers[ply][0];
-                    let k1 = killers[ply][1];
+                    let side = usize::from(b.side_to_move() == Color::Black);
+                    let k0_raw = killers[ply][0].map(|m| Entry::encode_move(Some(m)));
+                    let k1_raw = killers[ply][1].map(|m| Entry::encode_move(Some(m)));
                     let p1 = frames[ply].previous;
                     let p2 = if ply >= 2 {
                         frames[ply - 1].previous
                     } else {
                         None
                     };
-                    let counter = p1.and_then(|p| history.counter[p]);
+                    let counter_raw = p1
+                        .and_then(|p| history.counter[p])
+                        .map(|m| Entry::encode_move(Some(m)));
+                    let c1 = p1.map(|p| &history.cont[p * 768..(p + 1) * 768]);
+                    let c2 = p2.map(|p| &history.cont[p * 768..(p + 1) * 768]);
                     for v in self.quiets.items_mut() {
-                        let m = v.move_val();
-                        if Some(v.mv) == self.tt_raw {
-                            v.score = 2_000_000_000;
-                            continue;
-                        }
-                        if k0 == Some(m) {
+                        if Some(v.mv) == k0_raw {
                             v.score = 900_000;
-                        } else if k1 == Some(m) {
+                        } else if Some(v.mv) == k1_raw {
                             v.score = 899_000;
-                        } else if counter == Some(m) {
+                        } else if Some(v.mv) == counter_raw {
                             v.score = 850_000;
                         } else {
-                            let key = piece_to(b, m);
-                            let mut s = history.quiet[quiet_index(b, m, thr)] as i32;
-                            if let Some(prev) = p1 {
-                                s += history.cont[prev * 768 + key] as i32;
+                            let from = v.from_sq();
+                            let to = v.to_sq();
+                            let key = piece_to_raw(side, v.moved_code(), to);
+                            let mut s = history.quiet[quiet_index_raw(side, from, to, thr)] as i32;
+                            if let Some(row) = c1 {
+                                s += row[key] as i32;
                             }
-                            if let Some(prev2) = p2 {
-                                s += history.cont[prev2 * 768 + key] as i32;
+                            if let Some(row) = c2 {
+                                s += row[key] as i32;
                             }
                             v.score = s;
                         }
@@ -883,9 +1020,6 @@ impl MovePicker {
                     while self.quiet_cur < self.quiets.len {
                         let v = self.quiets.pick(self.quiet_cur);
                         self.quiet_cur += 1;
-                        if Some(v.mv) == self.tt_raw {
-                            continue;
-                        }
                         let m = v.move_val();
                         if Some(m) == excluded
                             || (root && root_moves.is_some_and(|r| !r.contains(&m)))
@@ -898,8 +1032,8 @@ impl MovePicker {
                 }
                 Stage::BadNoisies => {
                     while self.bad_cur < self.bad_len {
-                        // Safety: `bad[..bad_len]` is initialized before `bad_len` advances.
-                        let v = unsafe { self.bad[self.bad_cur].assume_init() };
+                        // Safety: `noisies.data[..bad_len]` is initialized before `bad_len` advances.
+                        let v = unsafe { self.noisies.data[self.bad_cur].assume_init() };
                         self.bad_cur += 1;
                         return Some(v);
                     }
@@ -935,33 +1069,30 @@ impl<const N: usize> MoveBuf<N> {
     fn fill(&mut self, b: &Board, noisy: bool) {
         self.len = 0;
         self.any_legal = false;
-        b.generate_moves(|mut group| {
+        let stm = b.side_to_move();
+        let opp_colors = b.colors(!stm).0;
+        let promo_rank = if stm == Color::White {
+            Rank::Seventh
+        } else {
+            Rank::Second
+        };
+        b.generate_moves(|group| {
             self.any_legal = true;
-            if noisy {
-                if b.piece_on(group.from) == Some(Piece::Pawn) {
-                    let rank = group.from as usize / 8;
-                    if rank
-                        != (if b.side_to_move() == Color::White {
-                            6
-                        } else {
-                            1
-                        })
-                    {
-                        group.to &= get_pawn_attacks(group.from, b.side_to_move());
-                    }
-                } else {
-                    group.to &= b.colors(!b.side_to_move());
+            let base = (group.from as u16) | 0x8000;
+            let meta = (group.piece as u8) | (NO_CAP << 3);
+            let mut to_bb = group.to.0;
+            if group.piece == Piece::Pawn {
+                if group.from.rank() == promo_rank {
+                    push_promos(self, base, meta, to_bb);
+                    return false;
                 }
+                if noisy {
+                    to_bb &= get_pawn_attacks(group.from, stm).0;
+                }
+            } else if noisy {
+                to_bb &= opp_colors;
             }
-            for mv in group {
-                assert!(self.len < N, "legal move buffer overflow");
-                self.data[self.len].write(Scored {
-                    mv: Entry::encode_move(Some(mv)),
-                    exchange: SEE_UNKNOWN,
-                    score: 0,
-                });
-                self.len += 1;
-            }
+            push_bb(self, base, meta, to_bb);
             false
         });
     }
@@ -972,41 +1103,28 @@ impl<const N: usize> MoveBuf<N> {
         quiets.any_legal = false;
         let stm = b.side_to_move();
         let opp_colors = b.colors(!stm).0;
+        let promo_rank = if stm == Color::White {
+            Rank::Seventh
+        } else {
+            Rank::Second
+        };
         b.generate_moves(|group| {
             noisies.any_legal = true;
             quiets.any_legal = true;
-            let is_pawn = b.piece_on(group.from) == Some(Piece::Pawn);
-            let pawn_atk = if is_pawn {
-                get_pawn_attacks(group.from, stm).0
-            } else {
-                0
-            };
-            for mv in group {
-                let to_bb = mv.to.bitboard().0;
-                let is_noisy = mv.promotion.is_some()
-                    || if is_pawn {
-                        (pawn_atk & to_bb) != 0
-                    } else {
-                        (opp_colors & to_bb) != 0
-                    };
-                let encoded = Entry::encode_move(Some(mv));
-                if is_noisy {
-                    assert!(noisies.len < 128, "noisy move buffer overflow");
-                    noisies.data[noisies.len].write(Scored {
-                        mv: encoded,
-                        exchange: SEE_UNKNOWN,
-                        score: 0,
-                    });
-                    noisies.len += 1;
-                } else {
-                    assert!(quiets.len < MAX_MOVES, "quiet move buffer overflow");
-                    quiets.data[quiets.len].write(Scored {
-                        mv: encoded,
-                        exchange: SEE_UNKNOWN,
-                        score: 0,
-                    });
-                    quiets.len += 1;
+            let base = (group.from as u16) | 0x8000;
+            let meta = (group.piece as u8) | (NO_CAP << 3);
+            let to_bb = group.to.0;
+            if group.piece == Piece::Pawn {
+                if group.from.rank() == promo_rank {
+                    push_promos(noisies, base, meta, to_bb);
+                    return false;
                 }
+                let pawn_atk = get_pawn_attacks(group.from, stm).0;
+                push_bb(noisies, base, meta, to_bb & pawn_atk);
+                push_bb(quiets, base, meta, to_bb & !pawn_atk);
+            } else {
+                push_bb(noisies, base, meta, to_bb & opp_colors);
+                push_bb(quiets, base, meta, to_bb & !opp_colors);
             }
             false
         });
@@ -1040,6 +1158,7 @@ struct Node {
     extensions: u8,
     eval: Option<i32>,
     cut_node: bool,
+    rep_floor: usize,
 }
 
 struct Worker<'a> {
@@ -1079,11 +1198,11 @@ impl<'a> Worker<'a> {
     }
     #[inline]
     fn tick(&mut self, ply: usize) -> Result<(), ()> {
-        self.pvlen[ply] = ply;
-        if self.stop.load(Ordering::Relaxed)
-            || self.local_stop.load(Ordering::Relaxed)
-            || self.max_nodes.is_some_and(|n| self.nodes >= n)
-            || ((self.nodes & 1023) == 0 && self.deadline.is_some_and(|t| Instant::now() >= t))
+        if self.max_nodes.is_some_and(|n| self.nodes >= n)
+            || ((self.nodes & 1023) == 0
+                && (self.stop.load(Ordering::Relaxed)
+                    || self.local_stop.load(Ordering::Relaxed)
+                    || self.deadline.is_some_and(|t| Instant::now() >= t)))
         {
             return Err(());
         }
@@ -1099,26 +1218,33 @@ impl<'a> Worker<'a> {
             0
         }
     }
-    fn repeated(&self, b: &Board) -> bool {
+    fn repeated(&self, b: &Board, ply: usize) -> bool {
         let index = self.reps.len() - 1;
-        let lower = index.saturating_sub(b.halfmove_clock() as usize);
-        let mut count = 0;
+        let dist =
+            (b.halfmove_clock() as usize).min(index.saturating_sub(self.frames[ply].rep_floor));
+        if dist < 4 {
+            return false;
+        }
+        let lower = index - dist;
+        let mut i = index - 4;
         let key = self.reps[index];
-        for i in (lower..index).rev() {
-            if self.reps[i] == u64::MAX {
-                break;
-            }
-            if (index - i) % 2 == 0 && self.reps[i] == key {
+        let mut count = 0;
+        loop {
+            if self.reps[i] == key {
                 count += 1;
                 if i >= self.root_rep || count >= 2 {
                     return true;
                 }
             }
+            if i < lower + 2 {
+                break;
+            }
+            i -= 2;
         }
         false
     }
     fn terminal(&self, b: &Board, ply: usize) -> Option<i32> {
-        if ply > 0 && (b.halfmove_clock() >= 100 || self.repeated(b) || insufficient(b)) {
+        if ply > 0 && (b.halfmove_clock() >= 100 || self.repeated(b, ply) || insufficient(b)) {
             if !b.checkers().is_empty() && !has_legal(b) {
                 return Some(-MATE + ply as i32);
             }
@@ -1154,15 +1280,23 @@ impl<'a> Worker<'a> {
         upd(&mut self.history.nonpawn_corr[(stm * 2 + 1) * CORR_SIZE + bh]);
     }
     #[inline]
-    fn history_score(&self, b: &Board, m: Move, ply: usize, threatened: u64) -> i32 {
+    fn history_score_raw(
+        &self,
+        side: usize,
+        from: usize,
+        to: usize,
+        moved: usize,
+        ply: usize,
+        threatened: u64,
+    ) -> i32 {
         let h = &self.history;
-        let key = piece_to(b, m);
+        let key = piece_to_raw(side, moved, to);
         let p2 = if ply >= 2 {
             self.frames[ply - 1].previous
         } else {
             None
         };
-        h.quiet[quiet_index(b, m, threatened)] as i32
+        h.quiet[quiet_index_raw(side, from, to, threatened)] as i32
             + self.frames[ply]
                 .previous
                 .map(|prev| h.cont[prev * 768 + key] as i32)
@@ -1170,18 +1304,23 @@ impl<'a> Worker<'a> {
             + p2.map(|prev2| h.cont[prev2 * 768 + key] as i32)
                 .unwrap_or(0)
     }
-    fn update_quiet(&mut self, b: &Board, m: Move, ply: usize, bonus: i32, threatened: u64) {
-        let i = quiet_index(b, m, threatened);
-        let p = self.frames[ply].previous;
-        let p2 = if ply >= 2 {
-            self.frames[ply - 1].previous
-        } else {
-            None
-        };
-        let key = piece_to(b, m);
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn update_quiet_raw(
+        &mut self,
+        side: usize,
+        from: usize,
+        to: usize,
+        key: usize,
+        p1: Option<usize>,
+        p2: Option<usize>,
+        bonus: i32,
+        threatened: u64,
+    ) {
+        let i = quiet_index_raw(side, from, to, threatened);
         let h = &mut self.history;
         h.quiet[i] = gravity(h.quiet[i], bonus);
-        if let Some(prev) = p {
+        if let Some(prev) = p1 {
             let ci = prev * 768 + key;
             h.cont[ci] = gravity(h.cont[ci], bonus);
         }
@@ -1189,6 +1328,26 @@ impl<'a> Worker<'a> {
             let ci = prev2 * 768 + key;
             h.cont[ci] = gravity(h.cont[ci], bonus);
         }
+    }
+    fn update_quiet(&mut self, b: &Board, m: Move, ply: usize, bonus: i32, threatened: u64) {
+        let side = usize::from(b.side_to_move() == Color::Black);
+        let key = piece_to(b, m);
+        let p1 = self.frames[ply].previous;
+        let p2 = if ply >= 2 {
+            self.frames[ply - 1].previous
+        } else {
+            None
+        };
+        self.update_quiet_raw(
+            side,
+            m.from as usize,
+            m.to as usize,
+            key,
+            p1,
+            p2,
+            bonus,
+            threatened,
+        );
     }
     fn score_moves<const N: usize>(
         &self,
@@ -1200,21 +1359,33 @@ impl<'a> Worker<'a> {
     ) -> bool {
         let tt_raw = ttmove.map(|m| Entry::encode_move(Some(m)));
         let defer = tt_raw.is_some_and(|raw| list.items().iter().any(|v| v.mv == raw));
-        let counter = self.frames[ply]
-            .previous
-            .and_then(|p| self.history.counter[p]);
+        let side = usize::from(b.side_to_move() == Color::Black);
+        let k0_raw = self.killers[ply][0].map(|m| Entry::encode_move(Some(m)));
+        let k1_raw = self.killers[ply][1].map(|m| Entry::encode_move(Some(m)));
+        let p1 = self.frames[ply].previous;
+        let p2 = if ply >= 2 {
+            self.frames[ply - 1].previous
+        } else {
+            None
+        };
+        let counter_raw = p1
+            .and_then(|p| self.history.counter[p])
+            .map(|m| Entry::encode_move(Some(m)));
         for v in list.items_mut() {
+            let m = v.move_val();
+            let cap = capture(b, m);
+            v.set_cap(cap);
             if Some(v.mv) == tt_raw {
                 v.score = 2_000_000_000;
                 continue;
             }
-            let m = v.move_val();
-            let cap = capture(b, m);
-            if cap.is_some() || m.promotion.is_some() {
-                v.score = 16 * cap.map(value).unwrap_or(0) - value(b.piece_on(m.from).unwrap())
+            if cap.is_some() || v.has_promo() {
+                v.score = 16 * cap.map(value).unwrap_or(0) - piece_value(v.moved_code() as u8)
                     + m.promotion.map(value).unwrap_or(0);
                 if let Some(c) = cap {
-                    v.score += self.history.cap[piece_to(b, m) * 6 + c as usize] as i32;
+                    v.score += self.history.cap
+                        [piece_to_raw(side, v.moved_code(), v.to_sq()) * 6 + c as usize]
+                        as i32;
                 }
                 if !defer {
                     v.exchange = if see_ge(b, m, 0) { SEE_GOOD } else { SEE_BAD };
@@ -1224,14 +1395,24 @@ impl<'a> Worker<'a> {
                         -100_000
                     };
                 }
-            } else if self.killers[ply][0] == Some(m) {
+            } else if Some(v.mv) == k0_raw {
                 v.score = 900_000;
-            } else if self.killers[ply][1] == Some(m) {
+            } else if Some(v.mv) == k1_raw {
                 v.score = 899_000;
-            } else if counter == Some(m) {
+            } else if Some(v.mv) == counter_raw {
                 v.score = 850_000;
             } else {
-                v.score = self.history_score(b, m, ply, threatened);
+                let from = v.from_sq();
+                let to = v.to_sq();
+                let key = piece_to_raw(side, v.moved_code(), to);
+                let mut s = self.history.quiet[quiet_index_raw(side, from, to, threatened)] as i32;
+                if let Some(prev) = p1 {
+                    s += self.history.cont[prev * 768 + key] as i32;
+                }
+                if let Some(prev2) = p2 {
+                    s += self.history.cont[prev2 * 768 + key] as i32;
+                }
+                v.score = s;
             }
         }
         defer
@@ -1241,8 +1422,8 @@ impl<'a> Worker<'a> {
             return;
         }
         for v in &mut list.items_mut()[1..] {
-            let m = v.move_val();
-            if tactical(b, m) {
+            if v.has_promo() || v.cap_code() != NO_CAP {
+                let m = v.move_val();
                 v.exchange = if see_ge(b, m, 0) { SEE_GOOD } else { SEE_BAD };
                 v.score += if v.exchange == SEE_GOOD {
                     1_000_000
@@ -1253,13 +1434,22 @@ impl<'a> Worker<'a> {
         }
     }
     #[inline]
-    fn prepare_child(&mut self, b: &Board, m: Move, ply: usize, extensions: u8, cut_node: bool) {
+    fn prepare_child_raw(
+        &mut self,
+        b: &Board,
+        m: Move,
+        key: usize,
+        ply: usize,
+        extensions: u8,
+        cut_node: bool,
+    ) {
         self.stack.note_move(ply + 1, b, m);
         self.frames[ply + 1] = Node {
-            previous: Some(piece_to(b, m)),
+            previous: Some(key),
             extensions,
             eval: None,
             cut_node,
+            rep_floor: self.frames[ply].rep_floor,
         };
     }
     #[inline]
@@ -1293,13 +1483,16 @@ impl<'a> Worker<'a> {
     }
     fn qsearch(&mut self, b: &Board, ply: usize, mut alpha: i32, beta: i32) -> Result<i32, ()> {
         self.tick(ply)?;
+        let pv = beta - alpha > 1;
+        if pv {
+            self.pvlen[ply] = ply;
+        }
         if let Some(v) = self.terminal(b, ply) {
             return Ok(v);
         }
         let check = !b.checkers().is_empty();
         let key = b.hash();
         let clock = b.halfmove_clock();
-        let pv = beta - alpha > 1;
         if ply + 1 >= MAX_PLY {
             if !has_legal(b) {
                 return Ok(if check {
@@ -1370,6 +1563,7 @@ impl<'a> Worker<'a> {
             self.stack.sync(b, ply, self.model);
         }
         let defer = self.score_moves(b, &mut moves, ttmove, ply, 0);
+        let stm = usize::from(b.side_to_move() == Color::Black);
         let ext = self.frames[ply].extensions;
         let mut searched_any = false;
         for i in 0..moves.len {
@@ -1379,33 +1573,36 @@ impl<'a> Worker<'a> {
             let v = moves.pick(i);
             let m = v.move_val();
             if self.selective && !check {
-                let mut gc: Option<bool> = None;
-                let ok = if v.exchange == SEE_GOOD {
-                    true
-                } else if v.exchange == SEE_BAD {
-                    let g = *gc.get_or_insert_with(|| gives_check(b, m));
-                    g && see_ge(b, m, -100)
-                } else if see_ge(b, m, 0) {
-                    true
+                let delta_fail =
+                    !v.has_promo() && static_eval + cap_value(v.cap_code()) + 170 < alpha;
+                if delta_fail {
+                    if !gives_check(b, m) {
+                        continue;
+                    }
+                    if v.exchange != SEE_GOOD && !see_ge(b, m, -100) {
+                        continue;
+                    }
                 } else {
-                    let g = *gc.get_or_insert_with(|| gives_check(b, m));
-                    g && see_ge(b, m, -100)
-                };
-                if !ok {
-                    continue;
-                }
-                if m.promotion.is_none()
-                    && static_eval + capture(b, m).map(value).unwrap_or(0) + 170 < alpha
-                    && !*gc.get_or_insert_with(|| gives_check(b, m))
-                {
-                    continue;
+                    let ok = if v.exchange == SEE_GOOD {
+                        true
+                    } else if v.exchange == SEE_BAD {
+                        gives_check(b, m) && see_ge(b, m, -100)
+                    } else if see_ge(b, m, 0) {
+                        true
+                    } else {
+                        gives_check(b, m) && see_ge(b, m, -100)
+                    };
+                    if !ok {
+                        continue;
+                    }
                 }
             }
             let mut child = b.clone();
             child.play_unchecked(m);
             self.tt.prefetch(child.hash());
             searched_any = true;
-            self.prepare_child(b, m, ply, ext, false);
+            let mv_key = piece_to_raw(stm, v.moved_code(), v.to_sq());
+            self.prepare_child_raw(b, m, mv_key, ply, ext, false);
             self.reps.push(repetition_key(&child));
             let result = self.qsearch(&child, ply + 1, -beta, -alpha);
             self.reps.pop();
@@ -1416,7 +1613,9 @@ impl<'a> Worker<'a> {
             }
             if s > alpha {
                 alpha = s;
-                self.set_pv(ply, m);
+                if pv {
+                    self.set_pv(ply, m);
+                }
                 if alpha >= beta {
                     break;
                 }
@@ -1450,6 +1649,9 @@ impl<'a> Worker<'a> {
             return self.qsearch(b, ply, alpha, beta);
         }
         self.tick(ply)?;
+        if beta - alpha > 1 {
+            self.pvlen[ply] = ply;
+        }
         if let Some(v) = self.terminal(b, ply) {
             return Ok(v);
         }
@@ -1509,6 +1711,7 @@ impl<'a> Worker<'a> {
         self.frames[ply].eval = if check { None } else { Some(static_eval) };
         let improving =
             ply >= 2 && !check && self.frames[ply - 2].eval.is_some_and(|v| static_eval > v);
+        let stm = usize::from(b.side_to_move() == Color::Black);
 
         if self.selective
             && !root
@@ -1530,7 +1733,6 @@ impl<'a> Worker<'a> {
                 if razor <= alpha {
                     return Ok(razor);
                 }
-                self.pvlen[ply] = ply;
             }
             if allow_null && depth >= 3 && static_eval >= beta && nonpawn(b) >= 500 && clock < 80 {
                 let r = 3 + depth / 3 + ((static_eval - beta) / 200).clamp(0, 3);
@@ -1553,12 +1755,11 @@ impl<'a> Worker<'a> {
                             extensions: ext,
                             eval: None,
                             cut_node: !self.frames[ply].cut_node,
+                            rep_floor: self.reps.len(),
                         };
-                        self.reps.push(u64::MAX);
                         self.reps.push(repetition_key(&nb));
                         let result =
                             self.search(&nb, depth - r, ply + 1, -beta, 1 - beta, false, None);
-                        self.reps.pop();
                         self.reps.pop();
                         let s = -result?;
                         if s >= beta {
@@ -1577,7 +1778,6 @@ impl<'a> Worker<'a> {
                                 None,
                             )?;
                             self.frames[ply] = saved;
-                            self.pvlen[ply] = ply;
                             if v >= beta {
                                 return Ok(s.min(MATE_THRESHOLD - 1));
                             }
@@ -1595,6 +1795,7 @@ impl<'a> Worker<'a> {
             if depth >= 5 && pb.abs() < MATE_THRESHOLD && !skip {
                 let mut caps = MoveBuf::<96>::new(b, true);
                 let defer = self.score_moves(b, &mut caps, ttmove, ply, 0);
+                let mut pc_synced = false;
                 for i in 0..caps.len {
                     if i == 1 && defer {
                         self.finish_see(b, &mut caps);
@@ -1615,8 +1816,12 @@ impl<'a> Worker<'a> {
                     let mut child = b.clone();
                     child.play_unchecked(m);
                     self.tt.prefetch(child.hash());
-                    self.stack.sync(b, ply, self.model);
-                    self.prepare_child(b, m, ply, ext, true);
+                    if !pc_synced {
+                        self.stack.sync(b, ply, self.model);
+                        pc_synced = true;
+                    }
+                    let mv_key = piece_to_raw(stm, v.moved_code(), v.to_sq());
+                    self.prepare_child_raw(b, m, mv_key, ply, ext, true);
                     self.reps.push(repetition_key(&child));
                     let r = self.qsearch(&child, ply + 1, -pb, 1 - pb).and_then(|s| {
                         if -s >= pb {
@@ -1669,7 +1874,6 @@ impl<'a> Worker<'a> {
                     self.frames[ply].cut_node = false;
                     let v = self.search(b, (depth - 1) / 2, ply, sb - 1, sb, false, Some(tm))?;
                     self.frames[ply] = saved;
-                    self.pvlen[ply] = ply;
                     singular_mv = Some(tm);
                     if v < sb {
                         singular_ext = if !pv && v < sb - 20 && ext < 7 { 2 } else { 1 };
@@ -1685,11 +1889,12 @@ impl<'a> Worker<'a> {
         let mut synced = false;
         let mut best = -INF;
         let mut bm = None;
+        let mut bm_quiet = false;
         let mut searched = 0usize;
         let mut quiet_count = 0i32;
-        let mut tried = [MaybeUninit::<Move>::uninit(); MAX_MOVES];
+        let mut tried = [MaybeUninit::<u16>::uninit(); MAX_MOVES];
         let mut tried_len = 0usize;
-        let mut tried_caps = [MaybeUninit::<(Move, Piece)>::uninit(); MAX_MOVES];
+        let mut tried_caps = [MaybeUninit::<u16>::uninit(); 128];
         let mut tried_caps_len = 0usize;
 
         while let Some(v) = picker.next(
@@ -1709,14 +1914,17 @@ impl<'a> Worker<'a> {
                 synced = true;
             }
             let m = v.move_val();
-            let cap = capture(b, m);
-            let quiet = cap.is_none() && m.promotion.is_none();
+            let from = v.from_sq();
+            let to = v.to_sq();
+            let moved = v.moved_code();
+            let cap_code = v.cap_code();
+            let quiet = cap_code == NO_CAP && !v.has_promo();
             let hist = if quiet && searched > 0 {
                 if v.score < 800_000 {
                     v.score
                 } else {
                     let thr = picker.threatened(b);
-                    self.history_score(b, m, ply, thr)
+                    self.history_score_raw(stm, from, to, moved, ply, thr)
                 }
             } else {
                 0
@@ -1729,7 +1937,7 @@ impl<'a> Worker<'a> {
                 && searched > 0
                 && !root
                 && !check
-                && m.promotion.is_none()
+                && !v.has_promo()
                 && Some(m) != ttmove
                 && best > -MATE_THRESHOLD
             {
@@ -1763,6 +1971,7 @@ impl<'a> Worker<'a> {
             }
             let mut child = b.clone();
             child.play_unchecked(m);
+            self.tt.prefetch(child.hash());
             let gives_check = gc.unwrap_or_else(|| !child.checkers().is_empty());
             if root
                 && self.tid == 0
@@ -1793,8 +2002,8 @@ impl<'a> Worker<'a> {
             } else {
                 true
             };
-            self.tt.prefetch(child.hash());
-            self.prepare_child(b, m, ply, child_ext, child_cut);
+            let mv_key = piece_to_raw(stm, moved, to);
+            self.prepare_child_raw(b, m, mv_key, ply, child_ext, child_cut);
             let mut reduction = 0;
             if self.selective
                 && depth >= 3
@@ -1851,17 +2060,19 @@ impl<'a> Worker<'a> {
             if s > best {
                 best = s;
                 bm = Some(m);
+                bm_quiet = quiet;
             }
             if s > alpha {
                 alpha = s;
-                self.set_pv(ply, m);
+                if pv {
+                    self.set_pv(ply, m);
+                }
                 if alpha >= beta {
                     if excluded.is_none() {
                         let bonus = (24 * depth * depth + 40 * depth).min(1600);
                         for slot in &tried_caps[..tried_caps_len] {
                             // Safety: `tried_caps[..tried_caps_len]` is initialized before `tried_caps_len` advances.
-                            let (other, c) = unsafe { slot.assume_init() };
-                            let idx = piece_to(b, other) * 6 + c as usize;
+                            let idx = unsafe { slot.assume_init() } as usize;
                             self.history.cap[idx] = gravity(self.history.cap[idx], -bonus);
                         }
                         if quiet {
@@ -1870,17 +2081,29 @@ impl<'a> Worker<'a> {
                                 self.killers[ply][0] = Some(m);
                             }
                             let thr = picker.threatened(b);
-                            self.update_quiet(b, m, ply, bonus, thr);
-                            if let Some(p) = self.frames[ply].previous {
+                            let p1 = self.frames[ply].previous;
+                            let p2 = if ply >= 2 {
+                                self.frames[ply - 1].previous
+                            } else {
+                                None
+                            };
+                            self.update_quiet_raw(stm, from, to, mv_key, p1, p2, bonus, thr);
+                            if let Some(p) = p1 {
                                 self.history.counter[p] = Some(m);
                             }
                             for slot in &tried[..tried_len] {
                                 // Safety: `tried[..tried_len]` is initialized before `tried_len` advances.
-                                let other = unsafe { slot.assume_init() };
-                                self.update_quiet(b, other, ply, -bonus, thr);
+                                let packed = unsafe { slot.assume_init() };
+                                let o_from = (packed & 63) as usize;
+                                let o_to = ((packed >> 6) & 63) as usize;
+                                let o_moved = (packed >> 12) as usize;
+                                let o_key = piece_to_raw(stm, o_moved, o_to);
+                                self.update_quiet_raw(
+                                    stm, o_from, o_to, o_key, p1, p2, -bonus, thr,
+                                );
                             }
-                        } else if let Some(c) = cap {
-                            let i = piece_to(b, m) * 6 + c as usize;
+                        } else if cap_code != NO_CAP {
+                            let i = mv_key * 6 + cap_code as usize;
                             self.history.cap[i] = gravity(self.history.cap[i], bonus);
                         }
                     }
@@ -1888,10 +2111,10 @@ impl<'a> Worker<'a> {
                 }
             }
             if quiet {
-                tried[tried_len].write(m);
+                tried[tried_len].write((v.mv & 0x0FFF) | ((moved as u16) << 12));
                 tried_len += 1;
-            } else if let Some(c) = cap {
-                tried_caps[tried_caps_len].write((m, c));
+            } else if cap_code != NO_CAP && tried_caps_len < 128 {
+                tried_caps[tried_caps_len].write((mv_key * 6 + cap_code as usize) as u16);
                 tried_caps_len += 1;
             }
         }
@@ -1913,7 +2136,7 @@ impl<'a> Worker<'a> {
                 UPPER
             };
             if !check
-                && bm.is_none_or(|m| capture(b, m).is_none() && m.promotion.is_none())
+                && (bm.is_none() || bm_quiet)
                 && (flag == EXACT
                     || (flag == LOWER && best > static_eval)
                     || (flag == UPPER && best < static_eval))

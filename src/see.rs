@@ -28,6 +28,7 @@ pub fn capture(b: &Board, m: Move) -> Option<Piece> {
     }
     None
 }
+#[cfg(test)]
 #[inline]
 pub fn tactical(b: &Board, m: Move) -> bool {
     m.promotion.is_some() || capture(b, m).is_some()
@@ -174,11 +175,15 @@ fn king_blockers(
     (blockers, pinners)
 }
 #[inline]
-fn all_attackers(b: &Board, sq: Square, occ: BitBoard) -> BitBoard {
+fn all_attackers(
+    b: &Board,
+    sq: Square,
+    occ: BitBoard,
+    diag: BitBoard,
+    ortho: BitBoard,
+) -> BitBoard {
     let knights = b.pieces(Piece::Knight);
     let kings = b.pieces(Piece::King);
-    let diag = b.pieces(Piece::Bishop) | b.pieces(Piece::Queen);
-    let ortho = b.pieces(Piece::Rook) | b.pieces(Piece::Queen);
     (get_pawn_attacks(sq, Color::Black) & b.colored_pieces(Color::White, Piece::Pawn))
         | (get_pawn_attacks(sq, Color::White) & b.colored_pieces(Color::Black, Piece::Pawn))
         | (get_knight_moves(sq) & knights)
@@ -191,10 +196,18 @@ fn all_attackers(b: &Board, sq: Square, occ: BitBoard) -> BitBoard {
 pub fn see_ge(b: &Board, m: Move, threshold: i32) -> bool {
     let own = b.side_to_move();
     let mover = b.piece_on(m.from).expect("SEE legal move");
-    if mover == Piece::King && b.color_on(m.to) == Some(own) {
-        return 0 >= threshold;
-    }
-    let victim = capture(b, m);
+    let to_piece = b.piece_on(m.to);
+    let (victim, is_ep) = if let Some(tp) = to_piece {
+        if b.color_on(m.to) == Some(own) {
+            debug_assert_eq!(mover, Piece::King);
+            return 0 >= threshold;
+        }
+        (Some(tp), false)
+    } else if mover == Piece::Pawn && m.from.file() != m.to.file() {
+        (Some(Piece::Pawn), true)
+    } else {
+        (None, false)
+    };
     let gain0 = victim.map(value).unwrap_or(0) + m.promotion.map(|v| value(v) - 100).unwrap_or(0);
     let mut swap = gain0 - threshold;
     if swap < 0 {
@@ -218,13 +231,20 @@ pub fn see_ge(b: &Board, m: Move, threshold: i32) -> bool {
     let from = m.from.bitboard();
     let to = m.to.bitboard();
     let mut occ = b.occupied() & !from & !to;
-    if victim.is_some() && b.piece_on(m.to).is_none() {
+    if is_ep {
         let capbit = if own == Color::White {
             BitBoard(to.0 >> 8)
         } else {
             BitBoard(to.0 << 8)
         };
         occ &= !capbit;
+    }
+
+    let diag = b.pieces(Piece::Bishop) | b.pieces(Piece::Queen);
+    let ortho = b.pieces(Piece::Rook) | b.pieces(Piece::Queen);
+    let mut atk = all_attackers(b, m.to, occ, diag, ortho) & occ;
+    if (atk & b.colors(opp)).is_empty() {
+        return true;
     }
 
     let occ_after = occ | to;
@@ -238,26 +258,35 @@ pub fn see_ge(b: &Board, m: Move, threshold: i32) -> bool {
     } else {
         (b.king(Color::White), own_king)
     };
-    let (blockers_w, pinners_w) = king_blockers(b, king_w, Color::Black, occ_after, to);
-    let (blockers_b, pinners_b) = king_blockers(b, king_b, Color::White, occ_after, to);
-    let blockers = [blockers_w, blockers_b];
-    let pinners = [pinners_w, pinners_b];
+    let mut kb_done = [false; 2];
+    let mut blockers = [BitBoard(0); 2];
+    let mut pinners = [BitBoard(0); 2];
 
-    let diag = b.pieces(Piece::Bishop) | b.pieces(Piece::Queen);
-    let ortho = b.pieces(Piece::Rook) | b.pieces(Piece::Queen);
-    let mut atk = all_attackers(b, m.to, occ);
     let mut stm = opp;
     let mut res = true;
 
     loop {
-        atk &= occ;
         let stm_idx = usize::from(stm == Color::Black);
         let mut mine = atk & b.colors(stm);
-        if !(pinners[stm_idx] & occ).is_empty() {
-            mine &= !blockers[stm_idx];
-        }
         if mine.is_empty() {
             break;
+        }
+        if !kb_done[stm_idx] {
+            let (ksq, enemy) = if stm == Color::White {
+                (king_w, Color::Black)
+            } else {
+                (king_b, Color::White)
+            };
+            let (bl, pi) = king_blockers(b, ksq, enemy, occ_after, to);
+            blockers[stm_idx] = bl;
+            pinners[stm_idx] = pi;
+            kb_done[stm_idx] = true;
+        }
+        if !(pinners[stm_idx] & occ).is_empty() {
+            mine &= !blockers[stm_idx];
+            if mine.is_empty() {
+                break;
+            }
         }
 
         let stm_can_promo = (stm == opp && opp_promo) || (stm == own && own_promo);
@@ -275,8 +304,6 @@ pub fn see_ge(b: &Board, m: Move, threshold: i32) -> bool {
         };
 
         if !pawns.is_empty() {
-            occ ^= BitBoard(pawns.0.isolate_lowest_one());
-            atk |= get_bishop_moves(m.to, occ) & diag;
             let promo = if stm_can_promo {
                 value(Piece::Queen) - 100
             } else {
@@ -291,49 +318,55 @@ pub fn see_ge(b: &Board, m: Move, threshold: i32) -> bool {
             if swap + promo_pad < (res as i32) {
                 break;
             }
+            occ ^= BitBoard(pawns.0.isolate_lowest_one());
+            atk = (atk | (get_bishop_moves(m.to, occ) & diag)) & occ;
             stm = !stm;
             continue;
         }
         let knights = mine & b.colored_pieces(stm, Piece::Knight);
         if !knights.is_empty() {
-            occ ^= BitBoard(knights.0.isolate_lowest_one());
             swap = 320 - swap;
             if swap + promo_pad < (res as i32) {
                 break;
             }
+            let bit = BitBoard(knights.0.isolate_lowest_one());
+            occ ^= bit;
+            atk ^= bit;
             stm = !stm;
             continue;
         }
         let bishops = mine & b.colored_pieces(stm, Piece::Bishop);
         if !bishops.is_empty() {
-            occ ^= BitBoard(bishops.0.isolate_lowest_one());
-            atk |= get_bishop_moves(m.to, occ) & diag;
             swap = 330 - swap;
             if swap + promo_pad < (res as i32) {
                 break;
             }
+            occ ^= BitBoard(bishops.0.isolate_lowest_one());
+            atk = (atk | (get_bishop_moves(m.to, occ) & diag)) & occ;
             stm = !stm;
             continue;
         }
         let rooks = mine & b.colored_pieces(stm, Piece::Rook);
         if !rooks.is_empty() {
-            occ ^= BitBoard(rooks.0.isolate_lowest_one());
-            atk |= get_rook_moves(m.to, occ) & ortho;
             swap = 500 - swap;
             if swap + promo_pad < (res as i32) {
                 break;
             }
+            occ ^= BitBoard(rooks.0.isolate_lowest_one());
+            atk = (atk | (get_rook_moves(m.to, occ) & ortho)) & occ;
             stm = !stm;
             continue;
         }
         let queens = mine & b.colored_pieces(stm, Piece::Queen);
         if !queens.is_empty() {
-            occ ^= BitBoard(queens.0.isolate_lowest_one());
-            atk |= (get_bishop_moves(m.to, occ) & diag) | (get_rook_moves(m.to, occ) & ortho);
             swap = 950 - swap;
             if swap + promo_pad < (res as i32) {
                 break;
             }
+            occ ^= BitBoard(queens.0.isolate_lowest_one());
+            atk =
+                (atk | (get_bishop_moves(m.to, occ) & diag) | (get_rook_moves(m.to, occ) & ortho))
+                    & occ;
             stm = !stm;
             continue;
         }

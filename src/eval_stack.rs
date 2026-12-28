@@ -1,7 +1,9 @@
 //! Reusable per-ply feature lists and i16 accumulators with half-size Finny cache.
-use crate::features;
 use crate::model::Model;
-use crate::simd::{add4_i16, add_i16, sub2_add_i16, sub_add_i16, sub_i16};
+use crate::simd::{
+    add4_i16, add_i16, sub2_add2_i16, sub2_add_copy_i16, sub2_add_i16, sub4_i16, sub_add_copy_i16,
+    sub_add_i16, sub_i16,
+};
 use cozy_chess::{Board, Color, Move, Piece};
 
 pub const MAX_PLY: usize = 128;
@@ -16,19 +18,32 @@ const PIECES: [Piece; 6] = [
     Piece::King,
 ];
 
-struct FinnyEntry {
-    pieces: [[u64; 6]; 2],
-    acc: Vec<i16>,
+const BUCKETS_16: [usize; 64] = [
+    0, 1, 2, 3, 3, 2, 1, 0, 4, 5, 6, 7, 7, 6, 5, 4, 8, 9, 10, 11, 11, 10, 9, 8, 8, 9, 10, 11, 11,
+    10, 9, 8, 12, 12, 13, 13, 13, 13, 12, 12, 12, 12, 13, 13, 13, 13, 12, 12, 14, 14, 15, 15, 15,
+    15, 14, 14, 14, 14, 15, 15, 15, 15, 14, 14,
+];
+
+/// Feature mapping shared between the full extractor and fast piece-delta NNUE.
+pub fn simple_context(board: &Board, view: usize) -> (usize, usize) {
+    let king = board.king(if view == 0 {
+        Color::White
+    } else {
+        Color::Black
+    }) as usize;
+    let vertical = if view == 0 { 0 } else { 56 };
+    let oriented = king ^ vertical;
+    let horizontal = if oriented & 7 > 3 { 7 } else { 0 };
+    (
+        768 * BUCKETS_16[oriented ^ horizontal],
+        vertical ^ horizontal,
+    )
 }
-impl FinnyEntry {
-    fn new(model: &Model) -> Self {
-        let mut acc = vec![0i16; model.width()];
-        model.initialize(&mut acc);
-        Self {
-            pieces: [[0u64; 6]; 2],
-            acc,
-        }
-    }
+#[inline]
+pub fn simple_index(view: usize, ctx: (usize, usize), color: usize, ty: usize, sq: usize) -> usize {
+    let enemy = usize::from(view != color);
+    let (base, flip) = ctx;
+    base + 384 * enemy + 64 * ty + (sq ^ flip)
 }
 
 #[inline]
@@ -38,33 +53,56 @@ fn finny_slot(ctx: (usize, usize)) -> usize {
 
 #[inline]
 fn apply_simple_delta(acc: &mut [i16], adds: &[usize], subs: &[usize], model: &Model) {
-    if subs.len() == 1 && adds.len() == 1 {
-        sub_add_i16(acc, model.row_i16(subs[0]), model.row_i16(adds[0]));
-    } else if subs.len() == 2 && adds.len() == 1 {
-        sub2_add_i16(
+    let (mut ai, mut si) = (0usize, 0usize);
+    while ai + 2 <= adds.len() && si + 2 <= subs.len() {
+        sub2_add2_i16(
             acc,
-            model.row_i16(subs[0]),
-            model.row_i16(subs[1]),
-            model.row_i16(adds[0]),
+            model.row_i16(subs[si]),
+            model.row_i16(subs[si + 1]),
+            model.row_i16(adds[ai]),
+            model.row_i16(adds[ai + 1]),
         );
-    } else {
-        let mut idx = 0;
-        while idx + 4 <= adds.len() {
-            add4_i16(
-                acc,
-                model.row_i16(adds[idx]),
-                model.row_i16(adds[idx + 1]),
-                model.row_i16(adds[idx + 2]),
-                model.row_i16(adds[idx + 3]),
-            );
-            idx += 4;
-        }
-        while idx < adds.len() {
-            add_i16(acc, model.row_i16(adds[idx]));
-            idx += 1;
-        }
-        for &s in subs {
-            sub_i16(acc, model.row_i16(s));
+        ai += 2;
+        si += 2;
+    }
+    while ai + 4 <= adds.len() {
+        add4_i16(
+            acc,
+            model.row_i16(adds[ai]),
+            model.row_i16(adds[ai + 1]),
+            model.row_i16(adds[ai + 2]),
+            model.row_i16(adds[ai + 3]),
+        );
+        ai += 4;
+    }
+    while si + 4 <= subs.len() {
+        sub4_i16(
+            acc,
+            model.row_i16(subs[si]),
+            model.row_i16(subs[si + 1]),
+            model.row_i16(subs[si + 2]),
+            model.row_i16(subs[si + 3]),
+        );
+        si += 4;
+    }
+    match (adds.len() - ai, subs.len() - si) {
+        (0, 0) => {}
+        (1, 1) => sub_add_i16(acc, model.row_i16(subs[si]), model.row_i16(adds[ai])),
+        (1, 2) => sub2_add_i16(
+            acc,
+            model.row_i16(subs[si]),
+            model.row_i16(subs[si + 1]),
+            model.row_i16(adds[ai]),
+        ),
+        _ => {
+            while ai < adds.len() {
+                add_i16(acc, model.row_i16(adds[ai]));
+                ai += 1;
+            }
+            while si < subs.len() {
+                sub_i16(acc, model.row_i16(subs[si]));
+                si += 1;
+            }
         }
     }
 }
@@ -107,20 +145,26 @@ impl Frame {
 
 pub struct EvalStack {
     frames: Vec<Frame>,
-    finny: [Vec<FinnyEntry>; 2],
+    finny_pieces: Vec<[[u64; 6]; 2]>,
+    finny_accs: Vec<i16>,
 }
 impl EvalStack {
     pub fn new(model: &Model) -> Self {
+        let width = model.width();
         let mut frames = Vec::with_capacity(MAX_PLY);
         for _ in 0..MAX_PLY {
-            frames.push(Frame::new(model.width()));
+            frames.push(Frame::new(width));
         }
-        let slots = 32;
-        let finny = [
-            (0..slots).map(|_| FinnyEntry::new(model)).collect(),
-            (0..slots).map(|_| FinnyEntry::new(model)).collect(),
-        ];
-        Self { frames, finny }
+        let finny_pieces = vec![[[0u64; 6]; 2]; 64];
+        let mut finny_accs = vec![0i16; 64 * width];
+        for slot_acc in finny_accs.chunks_exact_mut(width) {
+            model.initialize(slot_acc);
+        }
+        Self {
+            frames,
+            finny_pieces,
+            finny_accs,
+        }
     }
     #[inline]
     pub fn note_move(&mut self, child_ply: usize, parent: &Board, m: Move) {
@@ -128,26 +172,24 @@ impl EvalStack {
             return;
         }
         let stm_color = parent.side_to_move();
-        if parent.color_on(m.to) == Some(stm_color) {
-            self.frames[child_ply].hint = None;
-            return;
-        }
         let moved = parent
             .piece_on(m.from)
             .expect("move must have a source piece");
-        if moved == Piece::Pawn && m.from.file() != m.to.file() && parent.piece_on(m.to).is_none() {
-            self.frames[child_ply].hint = None;
-            return;
-        }
         if moved == Piece::King
-            && m.from.rank() == m.to.rank()
-            && (m.from.file() as i32 - m.to.file() as i32).abs() > 1
+            && (parent.color_on(m.to) == Some(stm_color)
+                || (m.from.rank() == m.to.rank()
+                    && (m.from.file() as i32 - m.to.file() as i32).abs() > 1))
         {
             self.frames[child_ply].hint = None;
             return;
         }
+        let cap = parent.piece_on(m.to);
+        if moved == Piece::Pawn && m.from.file() != m.to.file() && cap.is_none() {
+            self.frames[child_ply].hint = None;
+            return;
+        }
         let add_ty = m.promotion.unwrap_or(moved) as usize;
-        let cap_ty = parent.piece_on(m.to).map(|p| p as usize);
+        let cap_ty = cap.map(|p| p as usize);
         self.frames[child_ply].hint = Some(Transition::Move {
             parent_hash: parent.hash(),
             stm: usize::from(stm_color == Color::Black),
@@ -166,96 +208,114 @@ impl EvalStack {
     }
     pub fn sync(&mut self, board: &Board, ply: usize, model: &Model) {
         assert!(ply < MAX_PLY);
-        if self.frames[ply].valid && self.frames[ply].hash == board.hash() {
+        let hash = board.hash();
+        if self.frames[ply].valid && self.frames[ply].hash == hash {
             self.frames[ply].hint = None;
             return;
         }
-        self.sync_simple(board, ply, model);
+        self.sync_simple(board, ply, model, hash);
     }
-    fn sync_simple(&mut self, board: &Board, ply: usize, model: &Model) {
+    fn sync_simple(&mut self, board: &Board, ply: usize, model: &Model, hash: u64) {
         let width = model.width();
         let (previous, rest) = self.frames.split_at_mut(ply);
         let current = &mut rest[0];
         let parent = previous.last().filter(|f| f.valid);
         let hint = current.hint;
-        let types = 6;
+        if let Some(Transition::Null { parent_hash }) = hint {
+            if let Some(p) = parent.filter(|p| p.hash == parent_hash) {
+                current.ctx = p.ctx;
+                current.integer.copy_from_slice(&p.integer);
+                current.hash = hash;
+                current.valid = true;
+                current.hint = None;
+                return;
+            }
+        }
+        let transition = hint.filter(|tr| {
+            let parent_hash = match tr {
+                Transition::Null { parent_hash } | Transition::Move { parent_hash, .. } => {
+                    parent_hash
+                }
+            };
+            parent.is_some_and(|p| p.hash == *parent_hash)
+        });
         for view in 0..2 {
-            let context = features::simple_context(board, view);
+            let context = simple_context(board, view);
             current.ctx[view] = context;
             let acc = &mut current.integer[view * width..(view + 1) * width];
-            let transition = hint.filter(|tr| {
-                let parent_hash = match tr {
-                    Transition::Null { parent_hash } | Transition::Move { parent_hash, .. } => {
-                        parent_hash
-                    }
-                };
-                parent.is_some_and(|p| p.hash == *parent_hash)
-            });
 
             if let (Some(p), Some(tr)) = (parent.filter(|p| p.ctx[view] == context), transition) {
-                acc.copy_from_slice(&p.integer[view * width..(view + 1) * width]);
-                if let Transition::Move {
-                    stm,
-                    moved_ty,
-                    add_ty,
-                    from,
-                    to,
-                    cap_ty,
-                    ..
-                } = tr
-                {
-                    let mut adds = [0usize; 1];
-                    let mut subs = [0usize; 2];
-                    let mut n_add = 0usize;
-                    let mut n_sub = 0usize;
-                    if moved_ty < types {
-                        subs[n_sub] = features::simple_index(view, context, stm, moved_ty, from);
-                        n_sub += 1;
-                    }
-                    if add_ty < types {
-                        adds[n_add] = features::simple_index(view, context, stm, add_ty, to);
-                        n_add += 1;
-                    }
-                    if let Some(cty) = cap_ty {
-                        if cty < types {
-                            subs[n_sub] = features::simple_index(view, context, stm ^ 1, cty, to);
-                            n_sub += 1;
+                let p_acc = &p.integer[view * width..(view + 1) * width];
+                match tr {
+                    Transition::Null { .. } => acc.copy_from_slice(p_acc),
+                    Transition::Move {
+                        stm,
+                        moved_ty,
+                        add_ty,
+                        from,
+                        to,
+                        cap_ty,
+                        ..
+                    } => {
+                        let sub_from = simple_index(view, context, stm, moved_ty, from);
+                        let add_to = simple_index(view, context, stm, add_ty, to);
+                        if let Some(cty) = cap_ty {
+                            let sub_cap = simple_index(view, context, stm ^ 1, cty, to);
+                            sub2_add_copy_i16(
+                                acc,
+                                p_acc,
+                                model.row_i16(sub_from),
+                                model.row_i16(sub_cap),
+                                model.row_i16(add_to),
+                            );
+                        } else {
+                            sub_add_copy_i16(
+                                acc,
+                                p_acc,
+                                model.row_i16(sub_from),
+                                model.row_i16(add_to),
+                            );
                         }
                     }
-                    apply_simple_delta(acc, &adds[..n_add], &subs[..n_sub], model);
                 }
             } else {
-                let entry = &mut self.finny[view][finny_slot(context)];
+                let slot = view * 32 + finny_slot(context);
+                let entry_pieces = &mut self.finny_pieces[slot];
+                let entry_acc = &mut self.finny_accs[slot * width..(slot + 1) * width];
                 let mut adds = [0usize; 64];
                 let mut subs = [0usize; 64];
                 let mut n_add = 0usize;
                 let mut n_sub = 0usize;
                 for (c, &color) in COLORS.iter().enumerate() {
-                    for (ty, &piece) in PIECES.iter().take(types).enumerate() {
+                    for (ty, &piece) in PIECES.iter().enumerate() {
                         let new = board.colored_pieces(color, piece).0;
-                        let old = entry.pieces[c][ty];
-                        entry.pieces[c][ty] = new;
-                        let mut rem = old & !new;
+                        let old = entry_pieces[c][ty];
+                        let diff = old ^ new;
+                        if diff == 0 {
+                            continue;
+                        }
+                        entry_pieces[c][ty] = new;
+                        let mut rem = old & diff;
                         while rem != 0 {
                             let sq = rem.trailing_zeros() as usize;
                             rem &= rem - 1;
-                            subs[n_sub] = features::simple_index(view, context, c, ty, sq);
+                            subs[n_sub] = simple_index(view, context, c, ty, sq);
                             n_sub += 1;
                         }
-                        let mut ins = new & !old;
+                        let mut ins = new & diff;
                         while ins != 0 {
                             let sq = ins.trailing_zeros() as usize;
                             ins &= ins - 1;
-                            adds[n_add] = features::simple_index(view, context, c, ty, sq);
+                            adds[n_add] = simple_index(view, context, c, ty, sq);
                             n_add += 1;
                         }
                     }
                 }
-                apply_simple_delta(&mut entry.acc, &adds[..n_add], &subs[..n_sub], model);
-                acc.copy_from_slice(&entry.acc);
+                apply_simple_delta(entry_acc, &adds[..n_add], &subs[..n_sub], model);
+                acc.copy_from_slice(entry_acc);
             }
         }
-        current.hash = board.hash();
+        current.hash = hash;
         current.valid = true;
         current.hint = None;
     }
@@ -369,7 +429,19 @@ mod tests {
         let mut st = EvalStack::new(&model);
         st.sync(&b, 0, &model);
         let mut features = [Vec::new(), Vec::new()];
-        crate::features::extract(&b, &mut features);
+        for view in 0..2 {
+            let ctx = simple_context(&b, view);
+            for (c, &color) in COLORS.iter().enumerate() {
+                for (ty, &piece) in PIECES.iter().enumerate() {
+                    let mut bb = b.colored_pieces(color, piece).0;
+                    while bb != 0 {
+                        let sq = bb.trailing_zeros() as usize;
+                        bb &= bb - 1;
+                        features[view].push(simple_index(view, ctx, c, ty, sq) as u16);
+                    }
+                }
+            }
+        }
         let Model::V9 {
             ft,
             ft_bias,
