@@ -23,7 +23,6 @@ const MATE_THRESHOLD: i32 = 30000;
 const EXACT: u8 = 1;
 const LOWER: u8 = 2;
 const UPPER: u8 = 3;
-const LMR_SCALE: i32 = 1024;
 const MAX_MOVES: usize = 256;
 const HISTORY_LIMIT: i32 = 16384;
 const CORR_SIZE: usize = 16384;
@@ -809,7 +808,8 @@ fn push_promos<const N: usize>(buf: &mut MoveBuf<N>, base: u16, meta: u8, mut bb
         bb &= bb - 1;
         let sq_base = base | (to << 6);
         assert!(buf.len + 4 <= N, "move buffer overflow");
-        for promo in [4u16, 3, 2, 1] {
+        // Matches cozy_chess::PieceMovesIter order: Knight, Bishop, Rook, Queen.
+        for promo in [1u16, 2, 3, 4] {
             buf.data[buf.len].write(Scored {
                 mv: sq_base | (promo << 12),
                 exchange: SEE_UNKNOWN,
@@ -902,15 +902,7 @@ impl MovePicker {
                 Stage::GenNoisies => {
                     MoveBuf::<MAX_MOVES>::fill_split(b, &mut self.noisies, &mut self.quiets);
                     let stm = usize::from(b.side_to_move() == Color::Black);
-                    let mut i = 0;
-                    while i < self.noisies.len {
-                        if Some(self.noisies.items()[i].mv) == self.tt_raw {
-                            let last = self.noisies.len - 1;
-                            self.noisies.items_mut().swap(i, last);
-                            self.noisies.len = last;
-                            continue;
-                        }
-                        let v = &mut self.noisies.items_mut()[i];
+                    for v in self.noisies.items_mut() {
                         let m = v.move_val();
                         let cap = capture(b, m);
                         v.set_cap(cap);
@@ -923,7 +915,6 @@ impl MovePicker {
                                 as i32;
                         }
                         v.score = score;
-                        i += 1;
                     }
                     self.noisy_cur = 0;
                     self.stage = Stage::GoodNoisies;
@@ -933,6 +924,9 @@ impl MovePicker {
                     while self.noisy_cur < self.noisies.len {
                         let mut v = self.noisies.pick(self.noisy_cur);
                         self.noisy_cur += 1;
+                        if Some(v.mv) == self.tt_raw {
+                            continue;
+                        }
                         let m = v.move_val();
                         if Some(m) == excluded
                             || (root && root_moves.is_some_and(|r| !r.contains(&m)))
@@ -962,18 +956,6 @@ impl MovePicker {
                     self.stage = Stage::GenQuiets;
                 }
                 Stage::GenQuiets => {
-                    if self.tt_raw.is_some() {
-                        let mut i = 0;
-                        while i < self.quiets.len {
-                            if Some(self.quiets.items()[i].mv) == self.tt_raw {
-                                let last = self.quiets.len - 1;
-                                self.quiets.items_mut().swap(i, last);
-                                self.quiets.len = last;
-                                break;
-                            }
-                            i += 1;
-                        }
-                    }
                     if self.quiets.len == 0 {
                         self.stage = Stage::BadNoisies;
                         continue;
@@ -994,6 +976,10 @@ impl MovePicker {
                     let c1 = p1.map(|p| &history.cont[p * 768..(p + 1) * 768]);
                     let c2 = p2.map(|p| &history.cont[p * 768..(p + 1) * 768]);
                     for v in self.quiets.items_mut() {
+                        if Some(v.mv) == self.tt_raw {
+                            v.score = 2_000_000_000;
+                            continue;
+                        }
                         if Some(v.mv) == k0_raw {
                             v.score = 900_000;
                         } else if Some(v.mv) == k1_raw {
@@ -1021,6 +1007,9 @@ impl MovePicker {
                     while self.quiet_cur < self.quiets.len {
                         let v = self.quiets.pick(self.quiet_cur);
                         self.quiet_cur += 1;
+                        if Some(v.mv) == self.tt_raw {
+                            continue;
+                        }
                         let m = v.move_val();
                         if Some(m) == excluded
                             || (root && root_moves.is_some_and(|r| !r.contains(&m)))
@@ -1186,7 +1175,7 @@ struct Worker<'a> {
     root_moves: Option<Vec<Move>>,
     root_node_counts: [(Move, u64); MAX_MOVES],
     root_node_len: usize,
-    reductions: &'static [i16],
+    reductions: &'static [i8],
     pv: Vec<[Move; MAX_PLY]>,
     pvlen: [usize; MAX_PLY],
 }
@@ -1897,7 +1886,6 @@ impl<'a> Worker<'a> {
         let mut tried_len = 0usize;
         let mut tried_caps = [MaybeUninit::<u16>::uninit(); 128];
         let mut tried_caps_len = 0usize;
-        let mut tt_cap = false;
 
         while let Some(v) = picker.next(
             b,
@@ -1921,9 +1909,6 @@ impl<'a> Worker<'a> {
             let moved = v.moved_code();
             let cap_code = v.cap_code();
             let quiet = cap_code == NO_CAP && !v.has_promo();
-            if searched == 0 && Some(m) == ttmove {
-                tt_cap = !quiet;
-            }
             let hist = if quiet && searched > 0 {
                 if v.score < 800_000 {
                     v.score
@@ -2018,33 +2003,17 @@ impl<'a> Worker<'a> {
                 && !gives_check
                 && extension <= 0
             {
-                let mut r = self.reductions[depth.min((MAX_PLY - 1) as i32) as usize * MAX_MOVES
+                reduction = self.reductions[depth.min((MAX_PLY - 1) as i32) as usize * MAX_MOVES
                     + (searched + 1).min(MAX_MOVES - 1)] as i32;
-                if !pv {
-                    r += LMR_SCALE;
-                }
-                if !improving && ply > 0 {
-                    r += 768;
-                }
-                if self.frames[ply].cut_node {
-                    r += LMR_SCALE;
-                }
-                if tt_pv {
-                    r -= LMR_SCALE;
-                }
-                if tt_cap {
-                    r += 512;
-                }
+                reduction += (!pv as i32)
+                    + ((!improving && ply > 0) as i32)
+                    + (self.frames[ply].cut_node as i32)
+                    - (tt_pv as i32);
                 if self.tid > 0 && ((depth + self.tid as i32 + searched as i32) & 7) == 0 {
-                    r += 512;
+                    reduction += 1;
                 }
-                if self.killers[ply].contains(&Some(m)) {
-                    r -= LMR_SCALE;
-                }
-                if quiet {
-                    r -= hist / 10;
-                }
-                reduction = ((r + 512) >> 10).clamp(0, (d - 1).max(0));
+                reduction -= (self.killers[ply].contains(&Some(m)) as i32) + hist.div_euclid(10240);
+                reduction = reduction.clamp(0, (d - 1).max(0));
             }
             let nodes_before = if root { self.nodes } else { 0 };
             self.reps.push(repetition_key(&child));
@@ -2183,14 +2152,13 @@ impl<'a> Worker<'a> {
     }
 }
 
-fn reductions() -> &'static [i16] {
-    static RED: std::sync::OnceLock<Vec<i16>> = std::sync::OnceLock::new();
+fn reductions() -> &'static [i8] {
+    static RED: std::sync::OnceLock<Vec<i8>> = std::sync::OnceLock::new();
     RED.get_or_init(|| {
-        let mut r = vec![0i16; MAX_PLY * MAX_MOVES];
+        let mut r = vec![0; MAX_PLY * MAX_MOVES];
         for d in 1..MAX_PLY {
             for m in 1..MAX_MOVES {
-                let val = 0.90 + (d as f64).ln() * (m as f64).ln() / 2.15;
-                r[d * MAX_MOVES + m] = (val * LMR_SCALE as f64).round() as i16;
+                r[d * MAX_MOVES + m] = (0.90 + (d as f64).ln() * (m as f64).ln() / 2.15) as i8;
             }
         }
         r

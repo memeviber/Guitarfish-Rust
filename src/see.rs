@@ -28,8 +28,8 @@ pub fn capture(b: &Board, m: Move) -> Option<Piece> {
     }
     None
 }
-#[cfg(test)]
 #[inline]
+#[allow(dead_code)]
 pub fn tactical(b: &Board, m: Move) -> bool {
     m.promotion.is_some() || capture(b, m).is_some()
 }

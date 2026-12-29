@@ -6,3 +6,4 @@ SHA256SUMS.txt
 *.exe
 config.json
 games.pgn
+*.bak
