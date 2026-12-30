@@ -3,7 +3,7 @@ use crate::simd::{dot48_u8_i8, init_i16, v9_activate_fc1_screlu, v9_fc2_screlu};
 use std::fs;
 use std::path::Path;
 
-const EMBEDDED_V9_NET: &[u8] = include_bytes!("..\\models\\guitarfish_v9.gfnet");
+const EMBEDDED_V9_NET: &[u8] = include_bytes!("../models/guitarfish_v9.gfnet");
 
 pub enum Model {
     V9 {
