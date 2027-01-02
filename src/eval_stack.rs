@@ -449,7 +449,10 @@ mod tests {
             out_bias,
             scale,
             ..
-        } = &model;
+        } = &model
+        else {
+            panic!("expected V9 model");
+        };
         let act: Vec<i32> = features
             .iter()
             .map(|f| {

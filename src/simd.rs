@@ -358,6 +358,115 @@ mod avx {
         _mm_storeu_si128(out.as_mut_ptr().cast(), bytes);
     }
 
+    #[inline]
+    pub unsafe fn v10_pairwise_fc1_screlu(
+        ints0: &[i16],
+        ints1: &[i16],
+        h1_t: &[i8],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        let half = ints0.len() / 2;
+        let mut act_buf = MaybeUninit::<AlignedAct>::uninit();
+        let act_ptr = act_buf.as_mut_ptr().cast::<u8>();
+        let act32 = act_ptr.cast::<u32>();
+        let mut nnz_buf = MaybeUninit::<[u16; FC1_MAX_CHUNKS + 8]>::uninit();
+        let nnz = nnz_buf.as_mut_ptr().cast::<u16>();
+        let mut len = 0usize;
+        let zero = _mm256_setzero_si256();
+        let max_v = _mm256_set1_epi16(255);
+        let mut dst_chunk = 0usize;
+
+        for src in [ints0, ints1] {
+            let sp = src.as_ptr();
+            let mut i = 0usize;
+            while i + 32 <= half {
+                let a0 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(sp.add(i).cast()), zero),
+                    max_v,
+                );
+                let b0 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(sp.add(i + half).cast()), zero),
+                    max_v,
+                );
+                let a1 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(sp.add(i + 16).cast()), zero),
+                    max_v,
+                );
+                let b1 = _mm256_min_epi16(
+                    _mm256_max_epi16(_mm256_loadu_si256(sp.add(i + half + 16).cast()), zero),
+                    max_v,
+                );
+                let p0 = _mm256_srli_epi16(_mm256_mullo_epi16(a0, b0), 9);
+                let p1 = _mm256_srli_epi16(_mm256_mullo_epi16(a1, b1), 9);
+                let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(p0, p1), 0xD8);
+                _mm256_store_si256(act_ptr.add(dst_chunk * 4).cast(), packed);
+
+                let z = _mm256_cmpeq_epi32(packed, zero);
+                let mask = (!_mm256_movemask_ps(_mm256_castsi256_ps(z)) & 0xFF) as usize;
+                let idx = _mm_add_epi16(
+                    _mm_loadu_si128(NNZ_LUT[mask].as_ptr().cast()),
+                    _mm_set1_epi16(dst_chunk as i16),
+                );
+                _mm_storeu_si128(nnz.add(len).cast(), idx);
+                len += mask.count_ones() as usize;
+
+                i += 32;
+                dst_chunk += 8;
+            }
+        }
+
+        let bp = bias.as_ptr();
+        let mut acc = [ld(bp), ld(bp.add(8))];
+        let hp = h1_t.as_ptr();
+        for &i in std::slice::from_raw_parts(nnz, len) {
+            let i = i as usize;
+            let v = _mm256_set1_epi32(*act32.add(i) as i32);
+            let w = hp.add(i * 64);
+            acc[0] = dpbusd(acc[0], v, ld(w));
+            acc[1] = dpbusd(acc[1], v, ld(w.add(32)));
+        }
+
+        let s01 = _mm256_packs_epi32(
+            _mm256_srai_epi32(acc[0], 6),
+            _mm256_srai_epi32(acc[1], 6),
+        );
+        let a01 = screlu_i16(s01);
+        let bytes = _mm_packus_epi16(
+            _mm256_castsi256_si128(a01),
+            _mm256_extracti128_si256(a01, 1),
+        );
+        _mm_storeu_si128(out.as_mut_ptr().cast(), _mm_shuffle_epi32(bytes, 0xD8));
+    }
+
+    #[inline]
+    pub unsafe fn v10_fc2_screlu(h1_out: &[u8], h2: &[i8], bias: &[i32], out: &mut [u8]) {
+        let x = _mm256_broadcastsi128_si256(_mm_loadu_si128(h1_out.as_ptr().cast()));
+        let hp = h2.as_ptr();
+        let bp = bias.as_ptr();
+        let ones = _mm256_set1_epi16(1);
+        let fix = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        let pair = |row: usize| -> __m256i {
+            _mm256_madd_epi16(_mm256_maddubs_epi16(x, ld(hp.add(row * 16))), ones)
+        };
+        let hsum8 = |k: usize| -> __m256i {
+            let a = _mm256_hadd_epi32(pair(k), pair(k + 2));
+            let b = _mm256_hadd_epi32(pair(k + 4), pair(k + 6));
+            _mm256_permutevar8x32_epi32(_mm256_hadd_epi32(a, b), fix)
+        };
+        let s0 = _mm256_srai_epi32(_mm256_add_epi32(ld(bp), hsum8(0)), 5);
+        let s1 = _mm256_srai_epi32(_mm256_add_epi32(ld(bp.add(8)), hsum8(8)), 5);
+        let s2 = _mm256_srai_epi32(_mm256_add_epi32(ld(bp.add(16)), hsum8(16)), 5);
+        let s3 = _mm256_srai_epi32(_mm256_add_epi32(ld(bp.add(24)), hsum8(24)), 5);
+        let p01 = _mm256_packs_epi32(s0, s1);
+        let p23 = _mm256_packs_epi32(s2, s3);
+        let packed = _mm256_packus_epi16(screlu_i16(p01), screlu_i16(p23));
+        _mm256_storeu_si256(
+            out.as_mut_ptr().cast(),
+            _mm256_permutevar8x32_epi32(packed, fix),
+        );
+    }
+
     #[allow(dead_code)]
     #[inline]
     pub unsafe fn fc1_v9_screlu(act: &[u8], h1_t: &[i8], bias: &[i32], out: &mut [u8]) {
@@ -551,6 +660,86 @@ pub fn v9_fc2_screlu(h1_out: &[u8], h2: &[i8], bias: &[i32], out: &mut [u8]) {
         for output in 0..16 {
             let row = &h2[output * 32..(output + 1) * 32];
             let sum = bias[output] + dot_u8_i8(&h1_out[..32], row);
+            let value = (sum >> 5).clamp(0, 127) as u32;
+            out[output] = ((value * value) / 127) as u8;
+        }
+    })
+}
+
+#[allow(dead_code)]
+fn v10_pairwise_fc1_screlu_scalar(
+    ints0: &[i16],
+    ints1: &[i16],
+    h1_t: &[i8],
+    bias: &[i32],
+    out: &mut [u8],
+) {
+    let width = ints0.len();
+    let half = width / 2;
+    let mut act = vec![0u8; width];
+    for (dst, src) in [(0, ints0), (half, ints1)] {
+        for i in 0..half {
+            let a = (src[i] as i32).clamp(0, 255) as u32;
+            let b = (src[i + half] as i32).clamp(0, 255) as u32;
+            act[dst + i] = ((a * b) >> 9) as u8;
+        }
+    }
+    let mut sums: [i32; 16] = bias[..16].try_into().unwrap();
+    for (c, a) in act.chunks_exact(4).enumerate() {
+        if a.iter().all(|&x| x == 0) {
+            continue;
+        }
+        let w = &h1_t[c * 64..(c + 1) * 64];
+        for (s, wo) in sums.iter_mut().zip(w.chunks_exact(4)) {
+            *s += a
+                .iter()
+                .zip(wo)
+                .map(|(&x, &y)| x as i32 * y as i32)
+                .sum::<i32>();
+        }
+    }
+    for (o, s) in out.iter_mut().zip(sums) {
+        let c = (s >> 6).clamp(0, 127) as u32;
+        *o = ((c * c) / 127) as u8;
+    }
+}
+
+/// Fused V10 pairwise activation + sparse transposed FC1 (width -> 16) + SCReLU.
+#[inline]
+pub fn v10_pairwise_fc1_screlu(
+    ints0: &[i16],
+    ints1: &[i16],
+    h1_t: &[i8],
+    bias: &[i32],
+    out: &mut [u8],
+) {
+    let width = ints0.len();
+    assert_eq!(width, ints1.len());
+    assert_eq!(width % 4, 0);
+    assert!(h1_t.len() >= width * 16);
+    assert!(bias.len() >= 16);
+    assert!(out.len() >= 16);
+    avx2!(
+        if width % 64 == 0 && width / 4 <= FC1_MAX_CHUNKS {
+            avx::v10_pairwise_fc1_screlu(ints0, ints1, h1_t, bias, out)
+        } else {
+            v10_pairwise_fc1_screlu_scalar(ints0, ints1, h1_t, bias, out)
+        },
+        v10_pairwise_fc1_screlu_scalar(ints0, ints1, h1_t, bias, out)
+    )
+}
+
+#[inline]
+pub fn v10_fc2_screlu(h1_out: &[u8], h2: &[i8], bias: &[i32], out: &mut [u8]) {
+    assert!(h1_out.len() >= 16);
+    assert!(h2.len() >= 32 * 16);
+    assert!(bias.len() >= 32);
+    assert!(out.len() >= 32);
+    debug_assert!(h1_out[..16].iter().all(|&v| v <= 127));
+    avx2!(avx::v10_fc2_screlu(h1_out, h2, bias, out), {
+        for output in 0..32 {
+            let row = &h2[output * 16..(output + 1) * 16];
+            let sum = bias[output] + dot_u8_i8(&h1_out[..16], row);
             let value = (sum >> 5).clamp(0, 127) as u32;
             out[output] = ((value * value) / 127) as u8;
         }
@@ -857,6 +1046,44 @@ mod tests {
                 let x = (s as i32).clamp(0, 255) as u32;
                 assert_eq!(v9[i], ((x * x) >> 9) as u8);
             }
+        }
+    }
+
+    #[test]
+    fn v10_pairwise_fc1_and_fc2_match_scalar() {
+        for width in [64usize, 128, 512, 768, 1024] {
+            let ints0: Vec<i16> = (0..width)
+                .map(|i| ((i as i32 * 53) % 700 - 350) as i16)
+                .collect();
+            let ints1: Vec<i16> = (0..width)
+                .map(|i| ((i as i32 * 97 + 11) % 700 - 350) as i16)
+                .collect();
+            let h1_t: Vec<i8> = (0..16 * width)
+                .map(|i| (((i * 19 + 3) % 256) as i32 - 128) as i8)
+                .collect();
+            let bias: Vec<i32> = (0..16i32).map(|i| i * 7919 - 50000).collect();
+            let (mut got, mut want) = ([0u8; 16], [0u8; 16]);
+            v10_pairwise_fc1_screlu(&ints0, &ints1, &h1_t, &bias, &mut got);
+            v10_pairwise_fc1_screlu_scalar(&ints0, &ints1, &h1_t, &bias, &mut want);
+            assert_eq!(got, want, "width={width}");
+        }
+        let h1_out: Vec<u8> = (0..16).map(|i| ((i * 29 + 5) % 128) as u8).collect();
+        let h2: Vec<i8> = (0..32 * 16)
+            .map(|i| (((i * 31 + 7) % 256) as i32 - 128) as i8)
+            .collect();
+        let h2_bias: Vec<i32> = (0..32i32).map(|i| i * 333 - 5000).collect();
+        let mut got = [0u8; 32];
+        v10_fc2_screlu(&h1_out, &h2, &h2_bias, &mut got);
+        for o in 0..32 {
+            let s = h2_bias[o] + ref_dot(&h1_out, &h2[o * 16..(o + 1) * 16]);
+            let v = (s >> 5).clamp(0, 127) as u32;
+            assert_eq!(got[o], ((v * v) / 127) as u8, "o={o}");
+        }
+        for extreme in [i32::MIN, i32::MAX] {
+            let mut ext_out = [0u8; 32];
+            v10_fc2_screlu(&[0u8; 16], &[0i8; 512], &[extreme; 32], &mut ext_out);
+            let v = (extreme >> 5).clamp(0, 127) as u32;
+            assert_eq!(ext_out, [((v * v) / 127) as u8; 32]);
         }
     }
 
